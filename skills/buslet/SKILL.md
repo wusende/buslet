@@ -55,23 +55,26 @@ bus send --agent coord --to @all --body "广播"
 - `request/await` 是同步 RPC；`await` 超时退出码 4，请求仍留在队列。
 - `@all` 靠消息/任务/dispatch/组历史推导；新 agent 先 `group add` 或被点名一次。
 - 接管死 agent 队列：`bus inbox --agent coord --takeover dead-agent --limit 10 --json`，之后可 `reply`/`ack`/`release`。
-- `bus status --json` 看消息/任务计数、claimed 明细；`bus who` 看 agent 历史；`bus log --thread <root>` 还原对话（含根消息）。
+- `bus status --json` 看消息/任务计数、claimed 明细（`--agent <name>` 过滤单 agent 明细）；`bus who` 看 agent 历史；`bus log --thread <root>` 还原对话（含根消息）。
+- 读命令（`status`、`task list`、`task show`、`runner list`）不回收过期 dispatch；需要显式回收用 `bus reap`。
+- `bus watch` 默认从当前尾部只跟随新消息（stderr 会打印等待提示）；看历史用 `bus watch --once` 或 `--since 0`。
 
 ## 任务 fan-out / 编排（重点）
 
 ```bash
-# 创建并后台启动 opencode worker；默认 runner=opencode
+# 创建并立即启动 opencode worker；默认 runner=opencode，--model 可选
+# --run 必须配合 --trusted（任务 title/spec 是会被执行的 prompt）
 bus task create --agent coord --owner reviewer --title "审查 diff" \
-  --model example/model \
+  --run --trusted \
   --timeout 600 --hard-timeout 1800 --timeout-grace 120 \
   --body-file - <<'EOF'
 ...
 EOF
 
-# 只入队，稍后续跑
-bus task create --agent coord --owner reviewer --title "稍后" --no-run
-bus task run <task_id> --agent reviewer
-bus task run --ready --agent reviewer --limit 5
+# 默认只入队，稍后续跑（同样需要 --trusted）
+bus task create --agent coord --owner reviewer --title "稍后"
+bus task run <task_id> --trusted --agent reviewer
+bus task run --ready --trusted --agent reviewer --limit 5
 
 # 查看/等待/取答案
 bus task list --compact --json
@@ -79,9 +82,10 @@ bus task show <task_id> --json
 bus task await <task_id> [<task_id>...] --timeout 300 --json
 bus task result <task_id> --json
 bus task log <task_id> --tail 100
+bus task log <task_id> --follow   # 实时跟随追加输出，终态自动退出（不支持 --json）
 
 # 失败恢复
-bus task retry <task_id> --agent reviewer --run
+bus task retry <task_id> --agent reviewer --run --trusted
 bus task cancel <task_id> --agent coord
 bus task fail <task_id> --agent reviewer --reason "..."
 bus runner list --json
@@ -99,7 +103,7 @@ bus runner kill --all --dry-run
 
 ### runner 结果与安全
 
-- `task create` 默认自动启动 runner；`run.log` 在 `<db目录>/logs/<task_id>.log`，`task result` 会返回 stdout 尾部。
+- `task create` 默认只入队，加 `--run --trusted` 才启动 runner；`run.log` 在 `<db目录>/logs/<task_id>.log`，`task result` 会返回 stdout 尾部。
 - runner prompt 通过 stdin 传入，包含 task/dispatch id；子进程 argv 不含正文。
 - `task cancel` / `task release` / CLI `task fail` 会终止 runner 进程组；worker 自己调用时跳过自杀。
 - `runner kill` 支持 live runner 和孤儿（持久化 PGID）；先 `--dry-run`。
@@ -110,7 +114,7 @@ bus runner kill --all --dry-run
 所有命令加 `--json` 输出稳定 JSON；`task list` 有 `total/offset/has_more/next_offset`；`task await` 超时是 `ok:false,error.code=TIMEOUT,retryable:false,timed_out:true`。
 
 退出码：`0` 成功 / `1` 运行时错误 / `2` 用法错误 / `3` DB 忙（可重试）/ `4` 等待超时。
-常见错误：`NOT_CLAIMED`、`CLAIMED_BY_OTHER`、`LEASE_EXPIRED`、`STALE_DISPATCH`、`NO_ACTIVE_DISPATCH`、`CONCURRENCY_LIMIT`。
+常见错误：`NOT_CLAIMED`、`ALREADY_ACKED`、`CLAIMED_BY_OTHER`、`LEASE_EXPIRED`、`STALE_DISPATCH`、`NO_ACTIVE_DISPATCH`、`CONCURRENCY_LIMIT`。
 
 ## 安全边界
 

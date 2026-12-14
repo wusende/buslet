@@ -1603,12 +1603,30 @@ fn task_done_accepts_result_alias() {
 }
 
 #[test]
-fn unknown_recipient_sets_warning() {
+fn unknown_recipient_sets_warning_after_history_exists() {
     let (_dir, _path, store) = setup();
     let batch = store
         .send(&SendReq {
             agent: "codex".into(),
             to: "newbie".into(),
+            body: "hi".into(),
+            thread_id: None,
+            task_id: None,
+            kind: "message".into(),
+            priority: 0,
+            meta: None,
+            dedupe_key: None,
+            expires_in: None,
+        })
+        .unwrap();
+    // The first message in a fresh database has no history to compare
+    // against; it should not trigger a typo warning.
+    assert!(batch.warning.is_none());
+
+    let batch = store
+        .send(&SendReq {
+            agent: "codex".into(),
+            to: "omp".into(),
             body: "hi".into(),
             thread_id: None,
             task_id: None,
@@ -1625,22 +1643,6 @@ fn unknown_recipient_sets_warning() {
             .as_deref()
             .is_some_and(|w| w.contains("unknown recipient"))
     );
-
-    let batch = store
-        .send(&SendReq {
-            agent: "codex".into(),
-            to: "omp".into(),
-            body: "hi".into(),
-            thread_id: None,
-            task_id: None,
-            kind: "message".into(),
-            priority: 0,
-            meta: None,
-            dedupe_key: None,
-            expires_in: None,
-        })
-        .unwrap();
-    assert!(batch.warning.is_some());
 
     let batch = store
         .send(&SendReq {
@@ -1754,7 +1756,7 @@ fn timeout_uses_exit_code_4() {
     assert_eq!(output.status.code(), Some(4));
     let value = json_stdout(&output);
     assert_eq!(value["error"]["code"], "TIMEOUT");
-    assert_eq!(value["error"]["retryable"], true);
+    assert_eq!(value["error"]["retryable"], false);
 }
 
 #[test]
@@ -1870,8 +1872,35 @@ fn import_accepts_export_without_model() {
 }
 
 #[test]
-fn task_create_starts_runner_by_default() {
+fn task_create_queues_by_default_and_run_starts_runner() {
     let (_dir, path, _store) = setup();
+    let output = bin(&path)
+        .env("BUS_OPENCODE_BIN", "/bin/true")
+        .args([
+            "task",
+            "create",
+            "--agent",
+            "coord",
+            "--owner",
+            "worker",
+            "--title",
+            "queued by default",
+            "--model",
+            "example/model",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "task create failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = json_stdout(&output);
+    assert_eq!(value["run"]["started"], false);
+    assert_eq!(value["run"]["reason"], "no_run");
+    assert_eq!(value["task"]["state"], "ready");
+
     let output = bin(&path)
         .env("BUS_OPENCODE_BIN", "/bin/true")
         .args([
@@ -1885,6 +1914,8 @@ fn task_create_starts_runner_by_default() {
             "auto run",
             "--model",
             "example/model",
+            "--run",
+            "--trusted",
             "--json",
         ])
         .output()
@@ -1927,6 +1958,190 @@ fn task_create_starts_runner_by_default() {
             .unwrap_or("")
             .contains("exit=0")
     );
+}
+
+#[test]
+fn human_message_views_include_ulids() {
+    let (_dir, path, _store) = setup();
+    let send = bin(&path)
+        .args([
+            "send",
+            "--agent",
+            "codex",
+            "--to",
+            "omp",
+            "--body",
+            "human check",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(send.status.success());
+    let value = json_stdout(&send);
+    let id = value["id"].as_str().unwrap().to_string();
+
+    let inbox = bin(&path)
+        .args(["inbox", "--agent", "omp", "--limit", "1"])
+        .output()
+        .unwrap();
+    assert!(inbox.status.success());
+    let text = String::from_utf8_lossy(&inbox.stdout);
+    assert!(text.contains(&id), "inbox output missing ULID: {text}");
+
+    let log = bin(&path).args(["log", "--agent", "omp"]).output().unwrap();
+    assert!(log.status.success());
+    let text = String::from_utf8_lossy(&log.stdout);
+    assert!(text.contains(&id), "log output missing ULID: {text}");
+
+    let watch = bin(&path)
+        .args(["watch", "--once", "--since", "0", "--agent", "omp"])
+        .output()
+        .unwrap();
+    assert!(watch.status.success());
+    let text = String::from_utf8_lossy(&watch.stdout);
+    assert!(text.contains(&id), "watch output missing ULID: {text}");
+
+    let create = bin(&path)
+        .args([
+            "task", "create", "--agent", "coord", "--title", "linked", "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(create.status.success());
+    let task_id = json_stdout(&create)["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let link = bin(&path)
+        .args([
+            "send", "--agent", "coord", "--to", "omp", "--task", &task_id, "--body", "ctx",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(link.status.success());
+    let linked_id = json_stdout(&link)["id"].as_str().unwrap().to_string();
+    let show = bin(&path)
+        .args(["task", "show", &task_id])
+        .output()
+        .unwrap();
+    assert!(show.status.success());
+    let text = String::from_utf8_lossy(&show.stdout);
+    assert!(text.contains(&linked_id), "task show missing ULID: {text}");
+}
+
+#[test]
+fn status_agent_filters_per_agent_details() {
+    let (_dir, path, _store) = setup();
+    let send = bin(&path)
+        .args([
+            "send", "--agent", "alice", "--to", "bob", "--body", "one", "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(send.status.success());
+    let send = bin(&path)
+        .args([
+            "send", "--agent", "carol", "--to", "dave", "--body", "two", "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(send.status.success());
+    let inbox = bin(&path)
+        .args(["inbox", "--agent", "dave", "--json"])
+        .output()
+        .unwrap();
+    assert!(inbox.status.success());
+
+    let output = bin(&path)
+        .args(["status", "--agent", "bob", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "status --agent failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = json_stdout(&output);
+    assert_eq!(value["pending_by_agent"]["bob"], 1);
+    assert!(value["pending_by_agent"].get("dave").is_none());
+    assert!(value["claimed_by_agent"].get("dave").is_none());
+    assert!(value["oldest_pending_at"].is_string());
+
+    let output = bin(&path).args(["status", "--json"]).output().unwrap();
+    assert!(output.status.success());
+    let value = json_stdout(&output);
+    assert_eq!(value["pending_by_agent"]["bob"], 1);
+    assert_eq!(value["claimed_by_agent"]["dave"]["count"], 1);
+}
+
+#[test]
+fn task_result_human_does_not_duplicate_output_tail() {
+    let (dir, path, _store) = setup();
+    let stub = write_stub(
+        &dir,
+        "dup.sh",
+        "#!/bin/sh\ncat >/dev/null\necho DUP-MARKER\n",
+    );
+    let output = bin(&path)
+        .env("BUS_OPENCODE_BIN", &stub)
+        .args([
+            "task",
+            "create",
+            "--agent",
+            "coord",
+            "--owner",
+            "worker",
+            "--title",
+            "dup",
+            "--run",
+            "--trusted",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let task_id = json_stdout(&output)["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let output = bin(&path)
+        .args(["task", "await", &task_id, "--timeout", "10", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+
+    let output = bin(&path)
+        .args(["task", "result", &task_id, "--tail", "20"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        text.matches("DUP-MARKER").count(),
+        1,
+        "output tail duplicated: {text}"
+    );
+}
+
+#[test]
+fn release_acked_message_returns_already_acked() {
+    let (_dir, path, store) = setup();
+    let id = send(&store, "sender", "worker", "done");
+    assert_eq!(claim(&store, "worker", 1).len(), 1);
+    store.ack(&id, "worker").unwrap();
+    assert!(matches!(
+        store.release(&id, "worker", 0, false, None),
+        Err(BusError::AlreadyAcked(_))
+    ));
+
+    let output = bin(&path)
+        .args(["release", &id, "--agent", "worker", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let value = json_stdout(&output);
+    assert_eq!(value["error"]["code"], "ALREADY_ACKED");
 }
 
 #[test]
@@ -1981,8 +2196,19 @@ fn runner_kill_stops_all_live_runners() {
     let output = bin(&path)
         .env("BUS_OPENCODE_BIN", &script)
         .args([
-            "task", "create", "--agent", "coord", "--owner", "worker", "--title", "killable",
-            "--model", "x", "--json",
+            "task",
+            "create",
+            "--agent",
+            "coord",
+            "--owner",
+            "worker",
+            "--title",
+            "killable",
+            "--model",
+            "x",
+            "--run",
+            "--trusted",
+            "--json",
         ])
         .output()
         .unwrap();
@@ -2079,8 +2305,19 @@ fn runner_kill_with_dispatch_only_stops_that_runner() {
         let output = bin(&path)
             .env("BUS_OPENCODE_BIN", &script)
             .args([
-                "task", "create", "--agent", "coord", "--owner", "worker", "--title", title,
-                "--model", "x", "--json",
+                "task",
+                "create",
+                "--agent",
+                "coord",
+                "--owner",
+                "worker",
+                "--title",
+                title,
+                "--model",
+                "x",
+                "--run",
+                "--trusted",
+                "--json",
             ])
             .output()
             .unwrap();
@@ -2180,6 +2417,8 @@ fn task_create_enforces_per_agent_runner_limit() {
             "x",
             "--max-running",
             "1",
+            "--run",
+            "--trusted",
             "--json",
         ])
         .output()
@@ -2203,6 +2442,8 @@ fn task_create_enforces_per_agent_runner_limit() {
             "x",
             "--max-running",
             "1",
+            "--run",
+            "--trusted",
             "--json",
         ])
         .output()
@@ -2294,7 +2535,15 @@ fn task_run_await_result_and_prompt_stdin() {
     let output = bin(&path)
         .env("BUS_OPENCODE_BIN", &stub)
         .env("OUT_DIR", &out)
-        .args(["task", "run", &task_id, "--agent", "worker", "--json"])
+        .args([
+            "task",
+            "run",
+            &task_id,
+            "--trusted",
+            "--agent",
+            "worker",
+            "--json",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -2350,6 +2599,8 @@ fn task_cancel_stops_runner_process() {
             "worker",
             "--title",
             "cancel me",
+            "--run",
+            "--trusted",
             "--json",
         ])
         .output()
@@ -2391,6 +2642,8 @@ fn task_fail_by_task_id_kills_runner() {
             "worker",
             "--title",
             "fail by task",
+            "--run",
+            "--trusted",
             "--json",
         ])
         .output()
@@ -2442,6 +2695,8 @@ fn task_timeout_fails_and_stops_runner() {
             "timeout me",
             "--hard-timeout",
             "1",
+            "--run",
+            "--trusted",
             "--json",
         ])
         .output()
@@ -2495,6 +2750,8 @@ fn task_create_retry_after_concurrency_starts_existing() {
             "A",
             "--max-total",
             "1",
+            "--run",
+            "--trusted",
             "--json",
         ])
         .output()
@@ -2518,6 +2775,8 @@ fn task_create_retry_after_concurrency_starts_existing() {
             "B",
             "--max-total",
             "1",
+            "--run",
+            "--trusted",
             "--json",
         ])
         .output()
@@ -2544,6 +2803,8 @@ fn task_create_retry_after_concurrency_starts_existing() {
             "B",
             "--max-total",
             "1",
+            "--run",
+            "--trusted",
             "--json",
         ])
         .output()
@@ -2773,6 +3034,8 @@ fn task_soft_timeout_allows_grace_completion() {
             "soft timeout",
             "--timeout",
             "1",
+            "--run",
+            "--trusted",
             "--json",
         ])
         .output()
@@ -2819,6 +3082,8 @@ fn task_graceful_term_counts_as_completed() {
             "1",
             "--timeout-grace",
             "1",
+            "--run",
+            "--trusted",
             "--json",
         ])
         .output()
@@ -2856,6 +3121,8 @@ fn task_await_timeout_returns_live_overdue_task() {
             "overdue",
             "--timeout",
             "1",
+            "--run",
+            "--trusted",
             "--json",
         ])
         .output()
@@ -2907,4 +3174,347 @@ fn timeout_grace_requires_hard_timeout() {
     assert_eq!(output.status.code(), Some(2));
     let value = json_stdout(&output);
     assert_eq!(value["error"]["code"], "USAGE");
+}
+
+#[test]
+fn task_run_requires_trusted_acknowledgement() {
+    let (_dir, path, _store) = setup();
+    let output = bin(&path)
+        .args([
+            "task",
+            "create",
+            "--agent",
+            "coord",
+            "--owner",
+            "worker",
+            "--title",
+            "untrusted prompt",
+            "--run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let value = json_stdout(&output);
+    assert_eq!(value["error"]["code"], "USAGE");
+    let list = bin(&path)
+        .args(["task", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(list.status.success());
+    assert_eq!(json_stdout(&list)["total"], 0);
+
+    let create = bin(&path)
+        .args([
+            "task",
+            "create",
+            "--agent",
+            "coord",
+            "--owner",
+            "worker",
+            "--title",
+            "queued prompt",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(create.status.success());
+    let task_id = json_stdout(&create)["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let run = bin(&path)
+        .args(["task", "run", &task_id, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(run.status.code(), Some(2));
+    assert_eq!(json_stdout(&run)["error"]["code"], "USAGE");
+    let show = bin(&path)
+        .args(["task", "show", &task_id, "--json"])
+        .output()
+        .unwrap();
+    assert!(show.status.success());
+    assert_eq!(json_stdout(&show)["task"]["state"], "ready");
+}
+
+#[test]
+fn watch_once_empty_reports_no_messages() {
+    let (_dir, path, _store) = setup();
+    let output = bin(&path).args(["watch", "--once"]).output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("no messages"), "stdout={stdout}");
+}
+
+#[test]
+fn live_watch_prints_waiting_hint_to_stderr() {
+    let (_dir, path, _store) = setup();
+    let mut child = bin(&path)
+        .args(["watch"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    child.kill().unwrap();
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("watching for new messages after seq 0"),
+        "stderr={stderr}"
+    );
+}
+
+#[test]
+fn read_queries_do_not_reap_and_reap_command_requeues() {
+    let (_dir, path, store) = setup();
+    let task = store
+        .task_create(&buslet::TaskCreateReq {
+            created_by: "coord".into(),
+            owner: Some("worker".into()),
+            title: "stale dispatch".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let claim = store
+        .task_claim(&buslet::TaskClaimQuery {
+            agent: "worker".into(),
+            limit: 1,
+            lease_secs: 1800,
+            wait_secs: 0,
+        })
+        .unwrap();
+    let conn = Connection::open(&path).unwrap();
+    conn.execute(
+        "UPDATE dispatches SET lease_until=?1 WHERE id=?2",
+        params![now_ms() - 1, &claim[0].dispatch_id],
+    )
+    .unwrap();
+    drop(conn);
+
+    for args in [
+        vec!["status", "--json"],
+        vec!["task", "list", "--json"],
+        vec!["runner", "list", "--json"],
+    ] {
+        let output = bin(&path).args(&args).output().unwrap();
+        assert!(output.status.success());
+    }
+    let show = bin(&path)
+        .args(["task", "show", &task.id, "--json"])
+        .output()
+        .unwrap();
+    assert!(show.status.success());
+    assert_eq!(json_stdout(&show)["task"]["state"], "dispatched");
+
+    let reap = bin(&path).args(["reap", "--json"]).output().unwrap();
+    assert!(reap.status.success());
+    assert_eq!(json_stdout(&reap)["reaped"], 1);
+    let show = bin(&path)
+        .args(["task", "show", &task.id, "--json"])
+        .output()
+        .unwrap();
+    assert!(show.status.success());
+    let value = json_stdout(&show);
+    assert_eq!(value["task"]["state"], "ready");
+    assert_eq!(value["dispatches"][0]["state"], "abandoned");
+}
+
+#[test]
+fn reaper_respects_timeout_grace() {
+    let (_dir, path, store) = setup();
+    let task = store
+        .task_create_with_config(
+            &buslet::TaskCreateReq {
+                created_by: "coord".into(),
+                owner: Some("worker".into()),
+                title: "grace".into(),
+                ..Default::default()
+            },
+            &buslet::TaskCreateConfig {
+                hard_timeout_secs: Some(1),
+                timeout_grace_secs: Some(10),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let claim = store
+        .task_claim(&buslet::TaskClaimQuery {
+            agent: "worker".into(),
+            limit: 1,
+            lease_secs: 1800,
+            wait_secs: 0,
+        })
+        .unwrap();
+    let conn = Connection::open(&path).unwrap();
+    conn.execute(
+        "UPDATE dispatches SET created_at=?1 WHERE id=?2",
+        params![now_ms() - 3_000, &claim[0].dispatch_id],
+    )
+    .unwrap();
+    assert_eq!(store.reap_expired_dispatches().unwrap(), 0);
+    assert_eq!(store.task_show(&task.id).unwrap().task.state, "dispatched");
+
+    conn.execute(
+        "UPDATE dispatches SET created_at=?1 WHERE id=?2",
+        params![now_ms() - 14_000, &claim[0].dispatch_id],
+    )
+    .unwrap();
+    assert_eq!(store.reap_expired_dispatches().unwrap(), 1);
+    let show = store.task_show(&task.id).unwrap();
+    assert_eq!(show.task.state, "failed");
+    let result = show.task.result.unwrap_or_default();
+    assert!(result.contains("grace=10s"), "result={result}");
+}
+
+#[test]
+fn task_fail_accepts_long_runner_output() {
+    let (_dir, _path, store) = setup();
+    let task = store
+        .task_create(&buslet::TaskCreateReq {
+            created_by: "coord".into(),
+            owner: Some("worker".into()),
+            title: "long failure".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let claim = store
+        .task_claim(&buslet::TaskClaimQuery {
+            agent: "worker".into(),
+            limit: 1,
+            lease_secs: 1800,
+            wait_secs: 0,
+        })
+        .unwrap();
+    let reason = "x".repeat(20_000);
+    let outcome = store
+        .task_fail(&task.id, "worker", &claim[0].dispatch_id, Some(&reason))
+        .unwrap();
+    assert_eq!(outcome.state, "failed");
+    let show = store.task_show(&task.id).unwrap();
+    assert_eq!(show.task.result.as_deref(), Some(reason.as_str()));
+}
+
+#[test]
+fn task_await_accepts_timeout_above_600() {
+    let (_dir, path, _store) = setup();
+    let missing = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    let output = bin(&path)
+        .args(["task", "await", missing, "--timeout", "601", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(json_stdout(&output)["error"]["code"], "NOT_FOUND");
+
+    let output = bin(&path)
+        .args(["task", "await", missing, "--timeout", "86401", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(json_stdout(&output)["error"]["code"], "INVALID");
+}
+
+#[test]
+fn task_log_follow_streams_output_until_terminal() {
+    let (dir, path, _store) = setup();
+    let stub = write_stub(
+        &dir,
+        "stream.sh",
+        "#!/bin/sh\ncat >/dev/null\nsleep 0.4\necho STREAM-FIRST\nsleep 0.3\necho STREAM-SECOND\n",
+    );
+    let create = bin(&path)
+        .args([
+            "task", "create", "--agent", "coord", "--owner", "worker", "--title", "follow",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(create.status.success());
+    let task_id = json_stdout(&create)["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let rejected = bin(&path)
+        .args(["task", "log", &task_id, "--follow", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(rejected.status.code(), Some(2));
+    assert_eq!(json_stdout(&rejected)["error"]["code"], "USAGE");
+
+    let follow = bin(&path)
+        .args(["task", "log", &task_id, "--follow", "--tail", "0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    let run = bin(&path)
+        .env("BUS_OPENCODE_BIN", &stub)
+        .args([
+            "task",
+            "run",
+            &task_id,
+            "--trusted",
+            "--agent",
+            "worker",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "task run failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let output = follow.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("STREAM-FIRST"), "stdout={stdout}");
+    assert!(stdout.contains("STREAM-SECOND"), "stdout={stdout}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("following"), "stderr={stderr}");
+}
+
+#[test]
+fn task_log_follow_prints_initial_tail_then_appended_output() {
+    let (dir, path, _store) = setup();
+    let stub = write_stub(
+        &dir,
+        "stream2.sh",
+        "#!/bin/sh\ncat >/dev/null\necho BEFORE\nsleep 0.4\necho AFTER\n",
+    );
+    let create = bin(&path)
+        .env("BUS_OPENCODE_BIN", &stub)
+        .args([
+            "task",
+            "create",
+            "--agent",
+            "coord",
+            "--owner",
+            "worker",
+            "--title",
+            "follow-tail",
+            "--run",
+            "--trusted",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(create.status.success());
+    let task_id = json_stdout(&create)["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Give the runner time to write BEFORE, then follow with the default tail.
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    let output = bin(&path)
+        .args(["task", "log", &task_id, "--follow", "--tail", "5"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("BEFORE"), "stdout={stdout}");
+    assert!(stdout.contains("AFTER"), "stdout={stdout}");
+    assert_eq!(stdout.matches("BEFORE").count(), 1, "stdout={stdout}");
 }

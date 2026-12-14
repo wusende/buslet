@@ -276,6 +276,8 @@ pub enum BusError {
     NotOwner(String),
     #[error("not claimed: {0}")]
     NotClaimed(String),
+    #[error("message is already acked: {0}")]
+    AlreadyAcked(String),
     #[error("claimed by another agent: {0}")]
     ClaimedByOther(String),
     #[error("lease expired: {0}")]
@@ -324,6 +326,7 @@ impl BusError {
             BusError::NotFound(_) => "NOT_FOUND",
             BusError::NotOwner(_) => "NOT_OWNER",
             BusError::NotClaimed(_) => "NOT_CLAIMED",
+            BusError::AlreadyAcked(_) => "ALREADY_ACKED",
             BusError::ClaimedByOther(_) => "CLAIMED_BY_OTHER",
             BusError::LeaseExpired(_) => "LEASE_EXPIRED",
             BusError::Invalid(_) => "INVALID",
@@ -347,10 +350,7 @@ impl BusError {
     }
 
     pub fn retryable(&self) -> bool {
-        matches!(
-            self,
-            BusError::Busy | BusError::LeaseExpired(_) | BusError::Timeout(_)
-        )
+        matches!(self, BusError::Busy | BusError::LeaseExpired(_))
     }
 
     pub fn exit_code(&self) -> i32 {
@@ -1454,7 +1454,13 @@ impl Store {
     fn connect(&self) -> Result<Connection, BusError> {
         let conn = Connection::open(&self.path).map_err(map_db_error)?;
         // busy_timeout must be set before any locking pragma/transaction.
-        conn.busy_timeout(Duration::from_secs(5))
+        // BUS_BUSY_TIMEOUT_MS allows tuning lock wait for busy multi-agent DBs.
+        let busy_ms = std::env::var("BUS_BUSY_TIMEOUT_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(5_000)
+            .min(60_000);
+        conn.busy_timeout(Duration::from_millis(busy_ms))
             .map_err(map_db_error)?;
         conn.pragma_update(None, "synchronous", "FULL")
             .map_err(map_db_error)?;
@@ -1709,7 +1715,9 @@ impl Store {
             )
         } else if !req.to.starts_with('@') && req.to != from {
             let known = Self::known_agents(&tx)?;
-            if known.iter().any(|agent| agent == &req.to) {
+            if known.is_empty() || known.iter().any(|agent| agent == &req.to) {
+                // A fresh database has no history to compare against; a first
+                // message to a new agent is normal, not a likely typo.
                 None
             } else {
                 Some(format!(
@@ -2147,13 +2155,7 @@ impl Store {
             }
             "acked" => {
                 if msg.claimed_by.as_deref() == Some(agent.as_str()) {
-                    tx.commit()?;
-                    Ok(ReleaseOutcome {
-                        id,
-                        state: "acked".into(),
-                        attempts: msg.attempts,
-                        already: true,
-                    })
+                    Err(BusError::AlreadyAcked(id))
                 } else {
                     Err(BusError::NotOwner(id))
                 }
@@ -2205,6 +2207,14 @@ impl Store {
     }
 
     pub fn status(&self) -> Result<Status, BusError> {
+        self.status_for_agent(None)
+    }
+
+    pub fn status_for_agent(&self, agent: Option<&str>) -> Result<Status, BusError> {
+        let agent = match agent {
+            Some(agent) => Some(validate_agent(agent)?),
+            None => None,
+        };
         let conn = self.open_existing()?;
         let mut counts = BTreeMap::new();
         for state in ["pending", "claimed", "acked", "dead"] {
@@ -2224,27 +2234,54 @@ impl Store {
         }
         let mut pending_by_agent = BTreeMap::new();
         {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = if agent.is_some() {
+                conn.prepare(
+                    "SELECT to_agent, COUNT(*) FROM messages
+                     WHERE state='pending' AND to_agent=?1 GROUP BY to_agent",
+                )
+                .map_err(map_db_error)?
+            } else {
+                conn.prepare(
                     "SELECT to_agent, COUNT(*) FROM messages WHERE state='pending' GROUP BY to_agent",
                 )
-                .map_err(map_db_error)?;
-            let rows = stmt.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            })?;
-            for row in rows {
-                let (agent, count) = row?;
+                .map_err(map_db_error)?
+            };
+            let rows: Vec<(String, i64)> = if let Some(agent) = &agent {
+                stmt.query_map(params![agent], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })
+                .map_err(map_db_error)?
+                .collect::<Result<_, _>>()
+                .map_err(map_db_error)?
+            } else {
+                stmt.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })
+                .map_err(map_db_error)?
+                .collect::<Result<_, _>>()
+                .map_err(map_db_error)?
+            };
+            for (agent, count) in rows {
                 pending_by_agent.insert(agent, count);
             }
         }
-        let oldest_pending_at: Option<i64> = conn
-            .query_row(
+        let oldest_pending_at: Option<i64> = if let Some(agent) = &agent {
+            conn.query_row(
+                "SELECT MIN(created_at) FROM messages WHERE state='pending' AND to_agent=?1",
+                params![agent],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten()
+        } else {
+            conn.query_row(
                 "SELECT MIN(created_at) FROM messages WHERE state='pending'",
                 [],
                 |row| row.get(0),
             )
             .optional()?
-            .flatten();
+            .flatten()
+        };
         let mut task_counts = BTreeMap::new();
         for state in [
             "ready",
@@ -2270,24 +2307,50 @@ impl Store {
         }
         let mut claimed_by_agent = BTreeMap::new();
         {
-            let mut stmt = conn
-                .prepare(
+            let mut stmt = if agent.is_some() {
+                conn.prepare(
+                    "SELECT claimed_by, COUNT(*), MIN(lease_until)
+                     FROM messages
+                     WHERE state='claimed' AND claimed_by IS NOT NULL AND claimed_by=?1
+                     GROUP BY claimed_by",
+                )
+                .map_err(map_db_error)?
+            } else {
+                conn.prepare(
                     "SELECT claimed_by, COUNT(*), MIN(lease_until)
                      FROM messages WHERE state='claimed' AND claimed_by IS NOT NULL
                      GROUP BY claimed_by",
                 )
-                .map_err(map_db_error)?;
-            let rows = stmt.query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    ClaimedInfo {
-                        count: row.get(1)?,
-                        oldest_lease_until: row.get(2)?,
-                    },
-                ))
-            })?;
-            for row in rows {
-                let (agent, info) = row?;
+                .map_err(map_db_error)?
+            };
+            let rows: Vec<(String, ClaimedInfo)> = if let Some(agent) = &agent {
+                stmt.query_map(params![agent], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        ClaimedInfo {
+                            count: row.get(1)?,
+                            oldest_lease_until: row.get(2)?,
+                        },
+                    ))
+                })
+                .map_err(map_db_error)?
+                .collect::<Result<_, _>>()
+                .map_err(map_db_error)?
+            } else {
+                stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        ClaimedInfo {
+                            count: row.get(1)?,
+                            oldest_lease_until: row.get(2)?,
+                        },
+                    ))
+                })
+                .map_err(map_db_error)?
+                .collect::<Result<_, _>>()
+                .map_err(map_db_error)?
+            };
+            for (agent, info) in rows {
                 claimed_by_agent.insert(agent, info);
             }
         }
@@ -2990,18 +3053,26 @@ impl Store {
     }
 
     fn reap_expired_in_tx(tx: &rusqlite::Transaction<'_>, now: i64) -> Result<usize, BusError> {
-        let hard_expired: Vec<(String, String, Option<i64>, i64)> = {
+        let hard_expired: Vec<(String, String, Option<i64>, i64, i64)> = {
             let mut stmt = tx
                 .prepare(
-                    "SELECT id,task_id,runner_pgid,hard_timeout_secs
+                    "SELECT id,task_id,runner_pgid,hard_timeout_secs,
+                            COALESCE(timeout_grace_secs,0)
                      FROM dispatches
                      WHERE state='dispatched' AND hard_timeout_secs IS NOT NULL
-                       AND created_at + hard_timeout_secs * 1000 <= ?1",
+                       AND created_at + (hard_timeout_secs
+                                         + COALESCE(timeout_grace_secs,0) + 2) * 1000 <= ?1",
                 )
                 .map_err(map_db_error)?;
             let rows = stmt
                 .query_map(params![now], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
                 })
                 .map_err(map_db_error)?;
             let mut out = Vec::new();
@@ -3010,12 +3081,13 @@ impl Store {
             }
             out
         };
-        for (dispatch_id, task_id, runner_pgid, hard_timeout_secs) in &hard_expired {
+        for (dispatch_id, task_id, runner_pgid, hard_timeout_secs, grace_secs) in &hard_expired {
             if let Some(pgid) = runner_pgid {
                 terminate_process_group(*pgid);
             }
-            let reason =
-                format!("runner hard-timeout={hard_timeout_secs}s exceeded; killed by reaper");
+            let reason = format!(
+                "runner hard-timeout={hard_timeout_secs}s grace={grace_secs}s exceeded; killed by reaper"
+            );
             tx.execute(
                 "UPDATE dispatches SET state='abandoned', finished_at=?1, note=?2
                  WHERE id=?3 AND state='dispatched'",
@@ -3649,7 +3721,10 @@ impl Store {
         let task_id = validate_ulid(task_id)?;
         let dispatch_id = validate_ulid(dispatch_id)?;
         let agent = validate_agent(agent)?;
-        let reason = validate_optional_text(reason, "reason", 2000)?;
+        // Runner failure results include the captured output tail (up to 16 KiB);
+        // use the same limit as task results so a long tail cannot prevent the
+        // task from transitioning to failed.
+        let reason = validate_optional_text(reason, "reason", MAX_BODY_BYTES)?;
         let mut conn = self.open_existing()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let task: Option<Task> = tx

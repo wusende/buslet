@@ -51,7 +51,7 @@ enum Commands {
     /// Extend a message claim lease
     Touch(TouchArgs),
     /// Queue counts and per-agent pending counts
-    Status,
+    Status(StatusArgs),
     /// Read message history
     Log(LogArgs),
     /// List known agents and their queue counts
@@ -78,6 +78,15 @@ enum Commands {
     Gc(GcArgs),
     /// Self-check
     Doctor,
+    /// Reap expired dispatches and leases (write operation)
+    Reap,
+}
+
+#[derive(Debug, Args)]
+struct StatusArgs {
+    /// Only show pending/claimed details for this agent
+    #[arg(long = "agent")]
+    agent: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -318,7 +327,7 @@ struct RunnerKillArgs {
 
 #[derive(Debug, Subcommand)]
 enum TaskCommands {
-    /// Create a ready task
+    /// Create a ready task (queued; use --run to start a runner)
     Create(Box<TaskCreateArgs>),
     /// List tasks
     List(TaskListArgs),
@@ -402,7 +411,15 @@ struct TaskCreateArgs {
     #[arg(long = "dedupe-key")]
     dedupe_key: Option<String>,
 
-    /// Do not start a runner; leave the task ready
+    /// Start a runner immediately after creating the task
+    #[arg(long = "run", conflicts_with = "no_run")]
+    run: bool,
+
+    /// Acknowledge that task title/spec is trusted to send to a runner
+    #[arg(long = "trusted")]
+    trusted: bool,
+
+    /// Do not start a runner (default; kept for compatibility)
     #[arg(long = "no-run")]
     no_run: bool,
 
@@ -443,6 +460,10 @@ struct TaskCreateArgs {
 struct TaskExecArgs {
     /// Dispatch ULID returned by `task claim` or `task create`
     dispatch: String,
+
+    /// Acknowledge that task title/spec is trusted to send to a runner
+    #[arg(long = "trusted")]
+    trusted: bool,
 
     /// Runner agent (must match the dispatch owner)
     #[arg(long = "agent")]
@@ -555,6 +576,10 @@ struct TaskRetryArgs {
     /// Start a runner immediately after reopening
     #[arg(long)]
     run: bool,
+
+    /// Acknowledge that task title/spec is trusted to send to a runner
+    #[arg(long = "trusted")]
+    trusted: bool,
 }
 
 #[derive(Debug, Args)]
@@ -664,6 +689,10 @@ struct TaskRunArgs {
     #[arg(long)]
     ready: bool,
 
+    /// Acknowledge that task title/spec is trusted to send to a runner
+    #[arg(long = "trusted")]
+    trusted: bool,
+
     /// Owning agent (defaults to the task owner or creator)
     #[arg(long = "agent")]
     agent: Option<String>,
@@ -711,7 +740,7 @@ struct TaskAwaitArgs {
     #[arg(required = true)]
     ids: Vec<String>,
 
-    /// Wait timeout in seconds (0..=600)
+    /// Wait timeout in seconds (0..=86400)
     #[arg(long, default_value_t = 300)]
     timeout: u64,
 
@@ -738,6 +767,10 @@ struct TaskLogArgs {
     /// Number of trailing lines
     #[arg(long, default_value_t = 100)]
     tail: usize,
+
+    /// Follow appended output, exiting once the task reaches a terminal state
+    #[arg(long, short = 'f')]
+    follow: bool,
 
     /// Do not strip ANSI escape sequences
     #[arg(long)]
@@ -1134,9 +1167,8 @@ fn run(cli: Cli, wants_json: bool) -> Result<(), BusError> {
                 println!("touched {} lease_until={}", outcome.id, outcome.lease_until);
             }
         }
-        Commands::Status => {
-            let _ = store.reap_expired_dispatches();
-            let status = store.status()?;
+        Commands::Status(args) => {
+            let status = store.status_for_agent(args.agent.as_deref())?;
             let dispatched_without_process = runner_snapshot(&store)
                 .map(|rows| {
                     rows.iter()
@@ -1302,6 +1334,12 @@ fn run(cli: Cli, wants_json: bool) -> Result<(), BusError> {
                 None if args.once => 0,
                 None => store.max_seq()?,
             };
+            if !args.once && !json_mode {
+                eprintln!(
+                    "bus: watching for new messages after seq {last} (use --since 0 to include history)"
+                );
+            }
+            let mut shown = 0usize;
             loop {
                 let messages = store.messages_since(
                     args.agent.as_deref(),
@@ -1312,6 +1350,7 @@ fn run(cli: Cli, wants_json: bool) -> Result<(), BusError> {
                 )?;
                 for message in &messages {
                     last = message.seq;
+                    shown += 1;
                     if json_mode {
                         println!("{}", serde_json::to_string(&MessageView::from(message))?);
                     } else {
@@ -1319,9 +1358,20 @@ fn run(cli: Cli, wants_json: bool) -> Result<(), BusError> {
                     }
                 }
                 if args.once {
+                    if !json_mode && shown == 0 {
+                        println!("no messages");
+                    }
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(args.interval_ms));
+            }
+        }
+        Commands::Reap => {
+            let reaped = store.reap_expired_dispatches()?;
+            if json_mode {
+                print_json(&json!({"ok": true, "reaped": reaped}));
+            } else {
+                println!("reaped {reaped}");
             }
         }
         Commands::Task(args) => match args.command {
@@ -1336,14 +1386,19 @@ fn run(cli: Cli, wants_json: bool) -> Result<(), BusError> {
                 }
                 let runner = args.runner;
                 validate_runner(&runner)?;
+                if args.run {
+                    require_trusted(args.trusted)?;
+                }
                 let max_running = args
                     .max_running
                     .unwrap_or_else(|| env_limit("BUS_MAX_RUNNERS_PER_AGENT", 16));
                 let max_total = args
                     .max_total
                     .unwrap_or_else(|| env_limit("BUS_MAX_RUNNERS", 32));
-                let should_run =
-                    !args.no_run && runner != "none" && std::env::var_os("BUS_NO_RUN").is_none();
+                let should_run = args.run
+                    && !args.no_run
+                    && runner != "none"
+                    && std::env::var_os("BUS_NO_RUN").is_none();
                 let run_cwd = match args.cwd {
                     Some(cwd) => Some(resolve_runner_cwd(Some(cwd))?),
                     None => None,
@@ -1449,7 +1504,7 @@ fn run(cli: Cli, wants_json: bool) -> Result<(), BusError> {
                         json!({"started": false, "reason": "already_exists"})
                     }
                 } else if !should_run {
-                    let reason = if args.no_run {
+                    let reason = if !args.run || args.no_run {
                         "no_run"
                     } else if runner == "none" {
                         "runner_none"
@@ -1535,11 +1590,15 @@ fn run(cli: Cli, wants_json: bool) -> Result<(), BusError> {
                     } else if let Some(error) = run["error"].as_str() {
                         eprintln!("bus: warning: runner not started: {error}");
                     } else {
-                        println!("queued (no runner)");
+                        println!(
+                            "queued (start with: bus task run {} --trusted)",
+                            task_view.id
+                        );
                     }
                 }
             }
             TaskCommands::Exec(args) => {
+                require_trusted(args.trusted)?;
                 let agent = required_agent(args.agent)?;
                 validate_runner(&args.runner)?;
                 if args.runner == "none" {
@@ -1571,14 +1630,13 @@ fn run(cli: Cli, wants_json: bool) -> Result<(), BusError> {
                 }
             }
             TaskCommands::List(args) => {
-                let _ = store.reap_expired_dispatches();
                 let page = store.task_list_page(&TaskListFilter {
                     agent: args.agent,
                     state: args.state,
                     limit: args.limit,
                     offset: args.offset,
                 })?;
-                let processes = scan_runner_processes(store.path());
+                let processes = scan_runner_processes(&store);
                 let mut task_values: Vec<serde_json::Value> = page
                     .tasks
                     .iter()
@@ -1622,7 +1680,7 @@ fn run(cli: Cli, wants_json: bool) -> Result<(), BusError> {
             }
             TaskCommands::Show(args) => {
                 let show = store.task_show(&args.id)?;
-                let processes = scan_runner_processes(store.path());
+                let processes = scan_runner_processes(&store);
                 let task_value = enrich_task_json(&show.task, &processes);
                 if json_mode {
                     print_json(&json!({
@@ -1663,8 +1721,9 @@ fn run(cli: Cli, wants_json: bool) -> Result<(), BusError> {
                         println!("messages:");
                         for message in &show.messages {
                             println!(
-                                "  [{}] {} -> {} {} task={}",
+                                "  [{}] {} {} -> {} {} task={}",
                                 message.seq,
+                                escape_control(&message.id),
                                 escape_control(&message.from_agent),
                                 escape_control(&message.to_agent),
                                 message.state,
@@ -1718,6 +1777,9 @@ fn run(cli: Cli, wants_json: bool) -> Result<(), BusError> {
                 }
             }
             TaskCommands::Retry(args) => {
+                if args.run {
+                    require_trusted(args.trusted)?;
+                }
                 let agent = required_agent(args.agent)?;
                 let outcome = store.task_retry(&args.id, &agent)?;
                 let mut run = json!({"started": false, "reason": "not_requested"});
@@ -1899,6 +1961,7 @@ fn run(cli: Cli, wants_json: bool) -> Result<(), BusError> {
                         "task run <id> and --ready are mutually exclusive".into(),
                     ));
                 }
+                require_trusted(args.trusted)?;
                 let max_running = args
                     .max_running
                     .unwrap_or_else(|| env_limit("BUS_MAX_RUNNERS_PER_AGENT", 16));
@@ -2032,25 +2095,45 @@ fn run(cli: Cli, wants_json: bool) -> Result<(), BusError> {
                     }));
                 } else {
                     println!("state: {}", show.task.state);
+                    let tail = log["tail"].as_str().unwrap_or("");
+                    let has_tail = !tail.is_empty();
                     if let Some(result) = &show.task.result {
-                        println!("result:\n{}", escape_control(result));
+                        // The result embeds the runner output tail; avoid
+                        // printing the same lines twice when a log tail is shown.
+                        let display = if has_tail {
+                            result
+                                .split_once("\n--- output tail ---\n")
+                                .map(|(prefix, _)| prefix)
+                                .unwrap_or(result.as_str())
+                        } else {
+                            result.as_str()
+                        };
+                        println!("result:\n{}", escape_control(display));
                     } else {
                         println!("result: (none)");
                     }
-                    if let Some(tail) = log["tail"].as_str()
-                        && !tail.is_empty()
-                    {
+                    if has_tail {
                         println!("log tail:\n{tail}");
                     }
                 }
             }
             TaskCommands::Log(args) => {
-                let show = store.task_show(&args.id)?;
-                let log = task_log_text(&store, &show.task, args.tail, args.raw)?;
-                if json_mode {
-                    print_json(&json!({"ok": true, "task_id": show.task.id, "log": log}));
+                if args.follow {
+                    if json_mode {
+                        return Err(BusError::Usage(
+                            "--follow cannot be combined with --json; use a snapshot with --json or plain --follow"
+                                .into(),
+                        ));
+                    }
+                    print_task_log_follow(&store, &args.id, args.tail, args.raw)?;
                 } else {
-                    println!("{}", log["tail"].as_str().unwrap_or(""));
+                    let show = store.task_show(&args.id)?;
+                    let log = task_log_text(&store, &show.task, args.tail, args.raw)?;
+                    if json_mode {
+                        print_json(&json!({"ok": true, "task_id": show.task.id, "log": log}));
+                    } else {
+                        println!("{}", log["tail"].as_str().unwrap_or(""));
+                    }
                 }
             }
         },
@@ -2218,6 +2301,7 @@ fn run(cli: Cli, wants_json: bool) -> Result<(), BusError> {
                             }
                         }
                     }
+                    let alive_after = pids.iter().any(|pid| group_or_pid_alive(*pid));
                     killed.push(json!({
                         "task_id": row.task_id,
                         "dispatch_id": row.dispatch.id,
@@ -2225,7 +2309,7 @@ fn run(cli: Cli, wants_json: bool) -> Result<(), BusError> {
                         "runner": row.process.as_ref().map(|p| p.runner.clone()).or_else(|| row.dispatch.runner.clone()),
                         "pid": pids.first(),
                         "pids": pids,
-                        "alive": runner_row_alive(row),
+                        "alive": alive_after,
                         "signal": signal,
                         "task_aborted": task_aborted,
                         "error": error,
@@ -2756,6 +2840,7 @@ fn start_task_runner(
         .arg("task")
         .arg("exec")
         .arg(&claim.dispatch_id)
+        .arg("--trusted")
         .arg("--agent")
         .arg(&run_agent)
         .arg("--runner")
@@ -2994,15 +3079,17 @@ fn await_tasks(
     timeout_secs: u64,
     interval_ms: u64,
 ) -> Result<(serde_json::Value, bool), BusError> {
-    if timeout_secs > 600 {
-        return Err(BusError::Invalid("timeout must be 0..=600 seconds".into()));
+    if timeout_secs > 86_400 {
+        return Err(BusError::Invalid(
+            "timeout must be 0..=86400 seconds".into(),
+        ));
     }
     if !(100..=60_000).contains(&interval_ms) {
         return Err(BusError::Usage("--interval-ms must be 100..=60000".into()));
     }
     let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
     loop {
-        let processes = scan_runner_processes(store.path());
+        let processes = scan_runner_processes(store);
         let mut values = Vec::new();
         let mut all_terminal = true;
         for id in ids {
@@ -3058,6 +3145,124 @@ fn task_log_text(
         "tail": tail,
         "lines": tail.lines().count()
     }))
+}
+
+fn task_is_terminal(state: &str) -> bool {
+    matches!(state, "completed" | "failed" | "canceled" | "blocked")
+}
+
+fn print_task_log_follow(
+    store: &Store,
+    task_id: &str,
+    initial_tail: usize,
+    raw: bool,
+) -> Result<(), BusError> {
+    let show = store.task_show(task_id)?;
+    let path = task_log_path_from_show(store, &show.task)
+        .ok_or_else(|| BusError::NoLog(task_id.to_string()))?;
+    let mut offset = 0u64;
+    if let Ok(meta) = fs::metadata(&path) {
+        offset = meta.len();
+        if initial_tail > 0 {
+            let bytes = fs::read(&path)?;
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let text = if raw { text } else { strip_ansi(&text) };
+            let tail = tail_lines(&text, initial_tail);
+            if !tail.is_empty() {
+                print!("{tail}");
+                if !tail.ends_with('\n') {
+                    println!();
+                }
+                let _ = std::io::stdout().flush();
+            }
+        }
+    } else if task_is_terminal(&show.task.state) {
+        return Err(BusError::NoLog(task_id.to_string()));
+    }
+    eprintln!(
+        "bus: following {} (exits when the task finishes; Ctrl-C to stop)",
+        path.display()
+    );
+
+    let mut pending: Vec<u8> = Vec::new();
+    let mut terminal_since: Option<std::time::Instant> = None;
+    loop {
+        let show = store.task_show(task_id)?;
+        let terminal = task_is_terminal(&show.task.state);
+        let mut got_data = false;
+        if let Ok(meta) = fs::metadata(&path) {
+            let len = meta.len();
+            if len < offset {
+                offset = 0;
+                pending.clear();
+            }
+            if len > offset {
+                let mut file = fs::File::open(&path)?;
+                file.seek(SeekFrom::Start(offset))?;
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)?;
+                offset += bytes.len() as u64;
+                pending.extend_from_slice(&bytes);
+                got_data = true;
+                loop {
+                    match std::str::from_utf8(&pending) {
+                        Ok(text) => {
+                            let processed = if raw {
+                                text.to_string()
+                            } else {
+                                strip_ansi(text)
+                            };
+                            print!("{processed}");
+                            pending.clear();
+                            break;
+                        }
+                        Err(err) => {
+                            let valid = err.valid_up_to();
+                            if valid > 0 {
+                                let text = std::str::from_utf8(&pending[..valid]).unwrap_or("");
+                                let processed = if raw {
+                                    text.to_string()
+                                } else {
+                                    strip_ansi(text)
+                                };
+                                print!("{processed}");
+                                pending.drain(..valid);
+                            } else if let Some(invalid) = err.error_len() {
+                                let lossy = String::from_utf8_lossy(&pending[..valid + invalid])
+                                    .into_owned();
+                                let processed = if raw { lossy } else { strip_ansi(&lossy) };
+                                print!("{processed}");
+                                pending.drain(..valid + invalid);
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = std::io::stdout().flush();
+            }
+        }
+        if terminal {
+            let since = *terminal_since.get_or_insert_with(std::time::Instant::now);
+            if since.elapsed() >= Duration::from_millis(250) && !got_data {
+                break;
+            }
+        } else {
+            terminal_since = None;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if !pending.is_empty() {
+        let trailing = String::from_utf8_lossy(&pending);
+        let processed = if raw {
+            trailing.into_owned()
+        } else {
+            strip_ansi(&trailing)
+        };
+        print!("{processed}");
+    }
+    let _ = std::io::stdout().flush();
+    Ok(())
 }
 
 fn enrich_task_json(
@@ -3423,6 +3628,7 @@ struct RunnerProcess {
     runner: String,
     log: Option<String>,
     cwd: Option<String>,
+    started_at: Option<i64>,
 }
 
 #[derive(Debug)]
@@ -3443,7 +3649,7 @@ fn runner_snapshot(store: &Store) -> Result<Vec<RunnerRow>, BusError> {
         limit: 1000,
         offset: 0,
     })?;
-    let processes = scan_runner_processes(store.path());
+    let processes = scan_runner_processes(store);
     let mut rows = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for task in &tasks {
@@ -3486,12 +3692,41 @@ fn runner_snapshot(store: &Store) -> Result<Vec<RunnerRow>, BusError> {
 }
 
 fn runner_row_alive(row: &RunnerRow) -> bool {
-    row.process.is_some()
-        || row
-            .dispatch
-            .runner_pgid
-            .and_then(|pgid| u32::try_from(pgid).ok())
-            .is_some_and(group_or_pid_alive)
+    if row.process.is_some() {
+        return true;
+    }
+    let pid = row
+        .dispatch
+        .runner_pid
+        .or(row.dispatch.runner_pgid)
+        .and_then(|pid| u32::try_from(pid).ok());
+    let created_ms = chrono::DateTime::parse_from_rfc3339(&row.dispatch.created_at)
+        .map(|value| value.timestamp_millis())
+        .unwrap_or(0);
+    match pid {
+        Some(pid) if pid <= 1 => false,
+        Some(pid) => persisted_runner_alive(pid, created_ms),
+        None => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn persisted_runner_alive(pid: u32, dispatch_created_at: i64) -> bool {
+    let Some((state, start_ms)) = proc_state_and_start_ms(pid) else {
+        return false;
+    };
+    if matches!(state, 'Z' | 'X' | 'x') {
+        return false;
+    }
+    match start_ms {
+        Some(start_ms) => start_ms + 5_000 >= dispatch_created_at,
+        None => true,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn persisted_runner_alive(pid: u32, _dispatch_created_at: i64) -> bool {
+    group_or_pid_alive(pid)
 }
 
 fn runner_row_json(row: &RunnerRow) -> serde_json::Value {
@@ -3518,6 +3753,7 @@ fn runner_row_json(row: &RunnerRow) -> serde_json::Value {
         "timeout_grace_secs": row.dispatch.timeout_grace_secs,
         "log": row.process.as_ref().and_then(|p| p.log.clone()).or_else(|| row.dispatch.log_path.clone()),
         "cwd": row.process.as_ref().and_then(|p| p.cwd.clone()),
+        "started_at": format_opt_time(row.process.as_ref().and_then(|p| p.started_at)),
         "runner_pgid": row.dispatch.runner_pgid
     })
 }
@@ -3530,8 +3766,40 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn scan_runner_processes(db_path: &Path) -> HashMap<String, RunnerProcess> {
-    let expected_db = fs::canonicalize(db_path).unwrap_or_else(|_| db_path.to_path_buf());
+fn proc_state_and_start_ms(pid: u32) -> Option<(char, Option<i64>)> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let close = stat.rfind(')')?;
+    let rest = stat.get(close + 2..)?;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    let state = fields.first()?.chars().next()?;
+    // /proc/<pid>/stat field 22 (starttime); fields[0] is field 3 (state).
+    let ticks: i64 = fields.get(19)?.parse().ok()?;
+    let start_ms = proc_start_ticks_to_ms(ticks);
+    Some((state, start_ms))
+}
+
+#[cfg(target_os = "linux")]
+fn proc_start_ticks_to_ms(ticks: i64) -> Option<i64> {
+    let stat = fs::read_to_string("/proc/stat").ok()?;
+    let btime_secs: i64 = stat
+        .lines()
+        .find_map(|line| line.strip_prefix("btime "))?
+        .trim()
+        .parse()
+        .ok()?;
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    if hz <= 0 {
+        return None;
+    }
+    Some(btime_secs * 1000 + ticks * 1000 / hz as i64)
+}
+
+#[cfg(target_os = "linux")]
+fn scan_runner_processes(store: &Store) -> HashMap<String, RunnerProcess> {
+    let expected_db = fs::canonicalize(store.path()).unwrap_or_else(|_| store.path().to_path_buf());
+    let expected_exe = std::env::current_exe()
+        .ok()
+        .and_then(|path| fs::canonicalize(path).ok());
     let mut out = HashMap::new();
     let entries = match fs::read_dir("/proc") {
         Ok(entries) => entries,
@@ -3551,30 +3819,47 @@ fn scan_runner_processes(db_path: &Path) -> HashMap<String, RunnerProcess> {
             .filter(|part| !part.is_empty())
             .map(|part| String::from_utf8_lossy(part).into_owned())
             .collect();
-        if args.len() < 3 {
+        // Internal runner supervisor argv is exactly:
+        //   bus --db <path> task exec <dispatch> [--trusted] ...
+        if args.len() < 6 {
             continue;
         }
-        if Path::new(&args[0])
-            .file_name()
-            .and_then(|name| name.to_str())
-            != Some("bus")
+        if let Some(expected_exe) = &expected_exe {
+            let Some(actual_exe) = fs::canonicalize(&args[0]).ok() else {
+                continue;
+            };
+            if &actual_exe != expected_exe {
+                continue;
+            }
+        }
+        if args.get(1).map(String::as_str) != Some("--db")
+            || args.get(3).map(String::as_str) != Some("task")
+            || args.get(4).map(String::as_str) != Some("exec")
         {
             continue;
         }
-        let Some(task_pos) = args.iter().position(|arg| arg == "task") else {
+        let Some(dispatch_id) = args.get(5) else {
             continue;
         };
-        if args.get(task_pos + 1).map(String::as_str) != Some("exec") {
+        let actual_db = fs::canonicalize(&args[2]).unwrap_or_else(|_| PathBuf::from(&args[2]));
+        if actual_db != expected_db {
             continue;
         }
-        let Some(dispatch_id) = args.get(task_pos + 2) else {
+        let Some((state, start_ms)) = proc_state_and_start_ms(pid) else {
             continue;
         };
-        let actual_db = match flag_value(&args, "--db") {
-            Some(path) => fs::canonicalize(&path).unwrap_or_else(|_| PathBuf::from(path)),
-            None => continue,
-        };
-        if actual_db != expected_db {
+        if matches!(state, 'Z' | 'X' | 'x') {
+            continue;
+        }
+        // Cross-check the process start time against the dispatch creation
+        // time so a recycled PID cannot impersonate an old runner.
+        if let Ok(Some(dispatch)) = store.dispatch(dispatch_id) {
+            if let Some(start_ms) = start_ms
+                && start_ms + 5_000 < dispatch.created_at
+            {
+                continue;
+            }
+        } else {
             continue;
         }
         out.insert(
@@ -3584,6 +3869,7 @@ fn scan_runner_processes(db_path: &Path) -> HashMap<String, RunnerProcess> {
                 runner: flag_value(&args, "--runner").unwrap_or_else(|| "opencode".into()),
                 log: flag_value(&args, "--log"),
                 cwd: flag_value(&args, "--cwd"),
+                started_at: start_ms,
             },
         );
     }
@@ -3591,7 +3877,7 @@ fn scan_runner_processes(db_path: &Path) -> HashMap<String, RunnerProcess> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn scan_runner_processes(_db_path: &Path) -> HashMap<String, RunnerProcess> {
+fn scan_runner_processes(_store: &Store) -> HashMap<String, RunnerProcess> {
     HashMap::new()
 }
 
@@ -3674,6 +3960,18 @@ fn resolve_task_dispatch(
     }
 }
 
+fn require_trusted(trusted: bool) -> Result<(), BusError> {
+    if trusted {
+        Ok(())
+    } else {
+        Err(BusError::Usage(
+            "refusing to launch a runner without --trusted: task title/spec is an untrusted \
+             prompt; pass --trusted to acknowledge, queue without --run, or sandbox --cwd"
+                .into(),
+        ))
+    }
+}
+
 fn required_agent(agent: Option<String>) -> Result<String, BusError> {
     let agent = agent.ok_or(BusError::AgentRequired)?;
     buslet::validate_agent(&agent)
@@ -3748,8 +4046,9 @@ fn print_json(value: &serde_json::Value) {
 
 fn print_watch_message(message: &Message) {
     println!(
-        "[{}] {} -> {} {} {} thread={}",
+        "[{}] {} {} -> {} {} {} thread={}",
         message.seq,
+        escape_control(&message.id),
         escape_control(&message.from_agent),
         escape_control(&message.to_agent),
         message.state,
@@ -3810,8 +4109,9 @@ fn print_message(message: &Message) {
         .unwrap_or_default();
     let state = format!(" state={}", message.state);
     println!(
-        "[{}] {} -> {} ({}{}{}){}",
+        "[{}] {} {} -> {} ({}{}{}){}",
         message.seq,
+        escape_control(&message.id),
         escape_control(&message.from_agent),
         escape_control(&message.to_agent),
         escape_control(&message.kind),
@@ -3829,8 +4129,9 @@ fn print_log_message(message: &Message, full: bool) {
         truncate_chars(&escape_control(&message.body), 200)
     };
     println!(
-        "[{}] {} -> {} {} {} thread={}",
+        "[{}] {} {} -> {} {} {} thread={}",
         message.seq,
+        escape_control(&message.id),
         escape_control(&message.from_agent),
         escape_control(&message.to_agent),
         message.state,

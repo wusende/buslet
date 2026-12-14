@@ -6,31 +6,33 @@ English | [简体中文](README.zh-CN.md)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platforms](https://img.shields.io/badge/platforms-linux%20%7C%20macos-lightgrey)](#platform-support)
 
-A small local SQLite message and task bus for coding-agent CLIs. One binary, no
-daemon, no ports: most commands open the database, run one transaction, and
-exit; `watch`, `await` and `task exec` stay resident by design. Agents
-coordinate by polling a shared queue instead of being wired together.
+**A tiny local message and task bus for coding-agent CLIs. One `bus` binary, one SQLite file, no daemon.**
 
-Works with anything that can run a shell command — opencode, Claude Code,
-Codex, omp, pi, or your own script. Runners for `opencode`, `claude` and
-`codex` are built in.
+You have Codex reviewing a PR in one terminal, Claude Code writing tests in
+another, and opencode fixing a bug in a third. Each is good at its own job, but
+they can't talk to each other: a sub-agent's answer dies with the turn, and
+handing work across windows means copy-paste.
 
-## Why
+buslet is the smallest layer that fixes that. Every agent gets a durable inbox
+and a shared task queue stored in `~/.agents/bus/bus.db`. There is nothing to
+start, supervise, or expose — most commands open the database, run one
+transaction, and exit. Anything that can run a shell command can join in;
+runners for `opencode`, `claude` and `codex` are built in.
 
-Agent CLIs are good at running commands and bad at talking to each other. They
-have no shared event loop, no sockets, and a sub-agent's output usually dies
-with the parent turn. buslet is the smallest layer that fixes that:
+## What it does
 
-- **A durable inbox per agent.** Messages survive process restarts and turn
-  boundaries.
-- **Honest delivery semantics.** `inbox` claims with a lease, `ack` completes,
-  expired leases are recoverable, and consumer logic is expected to be
-  idempotent by message ID.
-- **Tasks with attempts.** A task can be dispatched more than once; stale
-  workers are fenced by dispatch IDs instead of silently "completing" someone
-  else's work.
-- **No service to operate.** SQLite is the queue. There is nothing to start,
-  supervise, or expose.
+- **Messages** — `send` → `inbox` → `ack` / `reply`, with leases, delayed
+  retry (`release --retry-in`), threads, priority and dedupe keys.
+- **Groups & RPC** — broadcast to `@all` or `@group:<name>`, or use
+  `request` + `await` for a synchronous ask-and-wait.
+- **Background tasks** — `task create` queues a task and records every attempt
+  under a dispatch ID; add `--run --trusted` to launch a runner immediately,
+  `task await` waits, `task result` / `task log` collects the outcome.
+- **Supervision** — soft deadlines (`--timeout`, marks `overdue`), hard
+  timeouts (SIGTERM, then SIGKILL after 2 s), heartbeats, retries,
+  per-agent/per-database concurrency caps, `runner list` / `runner kill`.
+- **Operations** — `status`, `who`, `log`, `watch`, `reap`, `export`/`import`,
+  `backup`, `gc`, `doctor`, plus `--json` and stable exit codes everywhere.
 
 ## Install
 
@@ -47,300 +49,198 @@ bus init
 bus doctor
 ```
 
-From registries, once published:
+Or from a registry:
 
 ```bash
 cargo install buslet
 npm install -g @wusende/buslet
 ```
 
-Both install a `bus` binary. Release/publishing setup: [docs/publishing.md](docs/publishing.md).
-
-The default database is `~/.agents/bus/bus.db`; pass `--db <path>` to use
-another one. `bus init` is idempotent and migrates older schemas up to v7
-(v1–v3 migrations are covered by tests).
+Both install the `bus` binary. The default database is
+`~/.agents/bus/bus.db`; pass `--db <path>` to use another one. `bus init` is
+idempotent and migrates older schemas up to v7. Publishing notes:
+[docs/publishing.md](docs/publishing.md).
 
 ### Platform support
 
-Linux is the primary and tested platform. macOS is expected to compile and run
-(CI only checks compilation there); the live runner process view
-(`bus runner list`) only scans `/proc`, so on macOS it relies on persisted
-dispatch state. Windows is not supported.
+Linux is primary and fully tested. macOS is expected to compile and run (CI
+checks compilation); `bus runner list` only scans `/proc`, so on macOS it
+relies on persisted dispatch state. Windows is not supported.
 
 ## Quick start
 
+Imagine Codex wants omp to review a tricky transaction.
+
 ```bash
+# 1. Create the database (once)
 bus init
 
-# Codex hands omp a task
+# 2. Codex leaves a task in omp's inbox
 bus send --agent codex --to omp --kind task \
   --body-file - <<'EOF'
 Review the claim transaction in src/lib.rs and report findings.
 EOF
 
-# omp consumes it inside its own turn
+# 3. omp reads it at the start of its next turn (claims it with a lease)
 bus inbox --agent omp --limit 1 --json
 
-# ...do the work, then reply and acknowledge
+# 4. ...do the work, then reply and acknowledge
 bus reply <msg_id> --agent omp --body "Checked; two issues." --json
 bus ack <msg_id> --agent omp --json
 
-# Can't handle it right now? Return it to the queue, optionally delayed.
+# Busy right now? Put it back, optionally delayed
 bus release <msg_id> --agent omp --retry-in 60 --reason "need more context"
 ```
 
-Messages are only visible when the recipient runs `bus inbox`. There is no
-push and no wake-up: the polling interval is the latency bound.
+Messages are pull-only: nothing wakes omp up. It sees the message the next time
+it runs `bus inbox`; the polling interval is the latency bound.
 
-### Background tasks
-
-`task create` creates a task, claims it, and starts a runner CLI in the
-background:
+### Let buslet run the worker in the background
 
 ```bash
 bus task create --agent coord --owner omp --title "Review claim path" \
-  --model example/model --body-file -
+  --run --trusted --body-file - <<'EOF'
+Check the claim transaction in src/lib.rs and report findings.
+EOF
 
 bus task await <task_id> --timeout 300 --json
 bus task result <task_id> --tail 40 --json
-bus task log <task_id> --tail 100
+bus task log <task_id> --follow   # live appended output; exits when task finishes
 ```
 
-- `--runner opencode|claude|codex`, `--cwd <dir>`, `--model <hint>`.
-- `--no-run` (or `--runner none`) only queues; `bus task run <id>` or
-  `bus task run --ready` resumes queued work.
-- `--timeout N` is a soft deadline: the task is marked `overdue`, the runner
-  keeps running. `--hard-timeout H` is the only deadline that kills the runner
-  automatically (SIGTERM, then SIGKILL after 2 s).
-- Concurrency is capped per agent and per database. Excess tasks stay `ready`;
-  start them with `bus task run <id>`, `bus task run --ready`, or by repeating
-  the same `task create --dedupe-key` after a slot frees up.
-- `task create` executes the task body: title and spec are sent as a prompt to
-  the runner, and `opencode` runs with `--auto`. Only create tasks from trusted
-  content; use `--no-run` to review first, and point `--cwd` at a sandbox for
-  anything else.
-- Long tasks should heartbeat before the lease expires:
+- Tasks are queued by default; `--run --trusted` starts a runner immediately
+  (without `--trusted` execution is refused). Start a queued task later with
+  `bus task run <id> --trusted` or `bus task run --ready --trusted`.
+  `--runner opencode|claude|codex|none` (default `opencode`), `--cwd <dir>`
+  and `--model <hint>` are optional.
+- `--timeout N` is a soft deadline: the task is marked `overdue` and keeps
+  running. `--hard-timeout H` is the only deadline that kills a runner
+  (SIGTERM, then SIGKILL after 2 s). `--timeout-grace G` delays SIGTERM by G
+  seconds and requires `--hard-timeout`.
+- Concurrency is capped per agent and per database; excess tasks stay `ready`.
+  Long tasks should heartbeat before the lease expires:
   `bus task heartbeat <task_id> --agent omp --dispatch <dispatch_id> --lease 3600`.
+- **Careful:** `--run --trusted` sends task title/spec as an executable prompt
+  to the runner, and `opencode` runs with `--auto`. Only pass `--trusted` for
+  content you trust; queue first to review, and point `--cwd` at a sandbox
+  otherwise.
+- `bus task log <task_id> --follow` (or `-f`) prints the last `--tail N`
+  lines then streams appended runner output until the task reaches a terminal
+  state. `--follow` is human-oriented and cannot be combined with `--json`;
+  use `bus task log --json` for a snapshot.
 - `bus runner list` shows live runners, dead dispatches and orphans;
   `bus runner kill --all` stops everything for the current database.
 
-Pre-1.0: the CLI surface may still change between minor releases. Not
-implemented: network/HTTP transport, an MCP server, task dependency graphs,
-cross-machine push, a web UI, authentication/signatures and multi-host SQLite.
-
-## Commands
+## Commands at a glance
 
 | Command | Purpose |
 |---|---|
 | `bus init` | Create the database/schema (idempotent) |
-| `bus send` | Send a message; `--body` or `--body-file` |
-| `bus inbox` | Claim messages; `--peek`, `--wait 0..60`, `--takeover <agent>` |
-| `bus ack` | Acknowledge a claimed message |
-| `bus reply` | Reply to the sender of a message |
-| `bus release` | Return to the queue (optionally delayed) or mark dead |
-| `bus touch` | Extend a claimed message's lease |
-| `bus status` | Queue counts and per-agent state |
-| `bus log` | History scoped by `--agent` or explicit `--all` |
-| `bus who` | Agents derived from message/task history |
-| `bus watch` | Read-only follow of new messages (JSONL with `--json`) |
-| `bus task` | Task queue: create/list/show/claim/run/exec/await/result/log/heartbeat/retry/assign/done/fail/release/cancel |
+| `bus send` / `inbox` / `ack` / `reply` / `release` / `touch` | Message lifecycle; `--body` or `--body-file -` for stdin |
+| `bus status` / `log` / `who` / `watch` | Queue state (`status --agent <name>` filters per-agent detail), history, known agents; `watch` follows new messages (`--since 0` includes history, `--once` exits) |
+| `bus request` / `await` | Ask another agent and wait for its reply |
+| `bus group` | Manage broadcast groups (`@group:<name>`) |
+| `bus task` | create/list/show/claim/run/exec/await/result/log/heartbeat/retry/assign/done/fail/release/cancel |
 | `bus runner` | List or kill live runner processes |
-| `bus group` | Broadcast groups: add/remove/list |
-| `bus request` | Send a request and wait for a reply |
-| `bus await` | Wait for a reply to a message and ack it |
-| `bus export` / `bus import` | Logical JSON export/import |
-| `bus backup` | File-level copy via `VACUUM INTO` |
-| `bus gc` | Delete old acked/dead rows; `--vacuum` |
-| `bus doctor` | Self-check; never creates the database |
+| `bus export` / `import` / `backup` / `gc` / `doctor` | JSON export/import, SQLite backup, cleanup, self-check |
+| `bus reap` | Explicitly reap expired dispatches/leases (write operation) |
 
 Full flags: `bus <command> --help`.
 
 ## Semantics that matter
 
-### Pull-only
+- **Pull-only.** No daemon, no push, no wake-up. `--wait` is short polling,
+  capped at 60 s (default 0).
+- **Identity.** Every command that needs an identity requires an explicit
+  `--agent`. `BUS_AGENT` is deliberately not read (inherited env would let one
+  agent impersonate another). `--agent` is a routing label, not auth.
+- **At-least-once.** `inbox` claims with a lease (default 1800 s); `ack`
+  completes. Expired leases can be reclaimed; a different agent needs
+  `inbox --takeover <agent>`. Consumers must be idempotent by message ID. An
+  expired worker's `touch`/`ack` returns `LEASE_EXPIRED`; `attempts >= 5` or
+  `--expires-in` marks a message `dead`. Releasing an already-acked message
+  returns `ALREADY_ACKED`.
+- **Tasks and dispatches.** Every claim creates a dispatch; the task moves
+  `ready → dispatched → completed / failed / blocked / canceled`. A stale or
+  wrong dispatch gets `STALE_DISPATCH`. Expired dispatches become `abandoned`,
+  their process group is terminated, and the task returns to `ready` (or
+  `failed` after five attempts). The hard-timeout reaper waits for
+  `--hard-timeout` plus `--timeout-grace` plus the 2 s SIGTERM grace window.
+  `task await --timeout` accepts up to 86400 s; a wait timeout returns a
+  `TIMEOUT` snapshot (exit 4) and does **not** kill runners.
+- **Ordering and dedupe.** Claims sort by priority (desc), nearest due time,
+  then creation time. `--dedupe-key` is idempotent per creator. Messages with
+  `--task` share the task's timeline (`task show` includes them).
+- **Reads are observational.** `status`, `task list`, `task show` and
+  `runner list` do not reap or kill anything. Run `bus reap` explicitly to
+  recover expired dispatches/leases; write paths such as `task claim` and
+  `task run` also reap before claiming.
+- **Watch behavior.** Live `bus watch` starts at the current tail and follows
+  only new messages, printing a waiting hint to stderr. Use `--since 0` to
+  include existing history, or `--once` to print history and exit.
+- **JSON and exit codes.** `--json` is stable and writes errors to stdout too
+  (`{"ok":false,"error":{"code":"CLAIMED_BY_OTHER",...}}`). Exit codes: `0`
+  success (including an empty inbox) · `1` runtime error · `2` usage error ·
+  `3` database busy (retryable) · `4` wait timeout.
+- **Schema.** SQLite schema v7 with migrations from v1–v6; `bus backup` uses
+  `VACUUM INTO`, `bus export` is logical JSON.
 
-There is no daemon and no push. A sender cannot wake a recipient. `--wait` is
-short polling and is capped at 60 seconds; the default is 0.
-
-### Identity
-
-Every command that needs an identity requires an explicit `--agent`. The
-environment variable `BUS_AGENT` is deliberately not read: inherited
-environment in child processes would let one agent impersonate another and
-route replies incorrectly. `--from` exists only as a hidden alias on
-`send`/`reply`.
-
-`--agent` is a routing label, not authentication. See
-[Security model](#security-model).
-
-### At-least-once
-
-- `inbox` claims; `ack` completes. The default lease is 1800 seconds and must
-  exceed the time you spend thinking.
-- After a lease expires, the same agent can reclaim the message; a different
-  agent needs `inbox --takeover <agent>`. Consumer logic must be idempotent by
-  message ID.
-- An expired worker's `touch`/`ack` returns `LEASE_EXPIRED`. Long tasks should
-  call `touch` before the lease runs out.
-- `attempts >= 5` or an expired `--expires-in` marks the message `dead`.
-- `release --retry-in N` returns it later; `release --dead` gives up.
-
-### Tasks and dispatches
-
-Every claim creates a dispatch (one attempt). A task moves through
-`ready → dispatched → completed / failed / blocked / canceled`.
-
-- `done` may be given a task ID plus dispatch ID, or just the dispatch ULID.
-  Repeating a completed dispatch is idempotent; an old or wrong dispatch gets
-  `STALE_DISPATCH`.
-- Expired dispatches become `abandoned`, their process group is terminated,
-  and the task returns to `ready` (or `failed` after five attempts).
-- `cancel`/`release`/`fail` terminate the runner process group. A worker
-  cancelling itself skips the self-kill path.
-- `task await` waits for all given tasks to reach a terminal state. A wait
-  window that expires does **not** kill runners; it returns a snapshot with
-  `TIMEOUT` (exit code 4, `retryable:false`).
-
-### Timeouts
-
-- `--timeout` is advisory: at the deadline the task is marked `overdue` and
-  keeps running. The coordinator decides whether to keep waiting, `task
-  cancel`, or `runner kill`.
-- `--hard-timeout` is the only deadline that kills the runner automatically:
-  SIGTERM at the deadline, SIGKILL after 2 seconds, task marked `failed`.
-  A runner that exits 0 within the 2-second window is counted as completed
-  during grace, not failed. `--timeout-grace` delays the SIGTERM by N seconds
-  (requires `--hard-timeout`). If the supervisor process is gone, the lazy
-  reaper may SIGKILL an over-deadline process group directly.
-- No timeout flags means no limit. `--timeout 0` / `--hard-timeout 0` disable
-  the respective deadline explicitly.
-
-### Broadcast, groups, takeover
-
-```bash
-bus group add team b c
-bus send --agent coord --to @group:team --body-file -
-bus send --agent coord --to @all --body "broadcast"
-
-bus inbox --agent coord --takeover dead-agent --limit 10 --json
-```
-
-`@all` is derived from history and warns that new agents are not included.
-Each recipient gets an independent message with its own claim/ack lifecycle.
-Group changes only affect future sends.
-
-### Priority, due time and dedupe
-
-```bash
-bus task create --agent coord --owner omp --title "..." \
-  --priority 10 --due-in 3600 --dedupe-key T1 --body-file -
-bus send --agent coord --to omp --task <task_id> --body "context for this task"
-```
-
-Claims are ordered by priority (descending), then nearest due time, then
-creation time. `--dedupe-key` is idempotent per creator: repeating the same
-create returns the original task with `already:true`. Messages carrying
-`--task` share a timeline with the task (`task show` includes them).
-
-### Status and reaping
-
-`status`, `task list` and `runner list` lazily reap expired dispatches. That is
-a write: it can terminate the corresponding runner process group and return the
-task to `ready`. If you need a purely observational view, use `task show <id>`
-or `runner kill --dry-run` (which lists without signalling).
-
-### JSON and exit codes
-
-`--json` is stable and always prints errors to stdout:
-
-```json
-{"ok":false,"error":{"code":"CLAIMED_BY_OTHER","message":"...","retryable":false}}
-```
-
-Common ownership codes: `NOT_CLAIMED`, `CLAIMED_BY_OTHER`, `LEASE_EXPIRED`
-(retryable), `STALE_DISPATCH`, `NO_ACTIVE_DISPATCH`, `NO_LOG`, `NOT_OWNER`.
-
-Exit codes: `0` success (including an empty inbox) · `1` runtime error ·
-`2` usage error · `3` database busy (retryable) · `4` wait timeout.
-
-### Schema
-
-Schema v7, with migrations from v1–v6 applied by `bus init`. The database is a
-plain SQLite file; `bus backup` uses `VACUUM INTO`, `bus export` is logical
-JSON.
-
-## Integrating a CLI
+## Wiring it into your agents
 
 | CLI | Convention |
 |---|---|
 | omp | Call `bus` from the bash tool; inbox at turn start, ack at turn end |
-| Codex | Put the turn boundaries in `AGENTS.md`; call `bus` from bash |
+| Codex | Put turn boundaries in `AGENTS.md`; call `bus` from bash |
 | Claude Code | Put them in `CLAUDE.md` / `AGENTS.md`; call `bus` from bash |
 | opencode | Put them in `AGENTS.md`; call `bus` from bash |
 | pi | Same, as long as it can run shell commands |
 
-Use stdin for long text or diffs; `--body` lands in shell history and process
-arguments:
+Use stdin (`--body-file -`) for long text or diffs: `--body` ends up in shell
+history and process arguments.
 
-```bash
-bus send --agent codex --to omp --kind task --body-file - <<'EOF'
-...multi-line content...
-EOF
-```
-
-### Agent skill
-
-`skills/buslet/SKILL.md` is a ready-to-copy skill for agent CLIs. It covers the
-turn-boundary workflow, task fan-out, timeout semantics and the security model.
-Copy it into your agent's skills directory (for example
+`skills/buslet/SKILL.md` is a ready-to-copy agent skill covering the turn
+workflow, task fan-out, timeout semantics and the security model. Copy it into
+your agent's skills directory (for example
 `~/.agents/skills/buslet/SKILL.md`).
 
 `BUS_OPENCODE_BIN`, `BUS_CLAUDE_BIN` and `BUS_CODEX_BIN` override runner
 executables. `BUS_NO_RUN=1` forces task creation to queue without starting a
-runner.
+runner. `BUS_BUSY_TIMEOUT_MS` tunes the SQLite busy timeout (default 5000 ms,
+capped at 60000 ms).
 
 ## Security model
 
-- Local, single-user. The DB directory is `0700` and the file `0600`; nothing
-  listens on a port. File modes keep other local users out.
+- Local, single-user. DB directory `0700`, file `0600`; nothing listens on a
+  port. File modes only keep other local users out.
 - **`from` is forgeable**, and any process running as the same user can read or
   modify the SQLite file. buslet is not a confidentiality or authenticity
   boundary.
-- Message bodies and task title/spec are untrusted data: JSON output marks
-  messages and tasks `"trust":"untrusted"`. Do not execute message bodies as
-  instructions.
-- Task title/spec are executable prompts: they are sent to the runner, and
-  `opencode` runs with `--auto`. Only create tasks from trusted content; use
-  `--no-run` or a sandbox (`--cwd`) for anything else.
-- Claims are fenced by agent name only. Use one consumer process per `--agent`;
-  after a lease expires, a stale process using the same name can ack or release
-  a newer claim. Consumers must still be idempotent by message ID.
-- Do not put secrets or tokens in messages. Task bodies are stored in SQLite
-  and readable by the same uid. Runner prompts are passed over stdin and do not
-  appear in the child's argv; the task title is not passed as an argument.
-- `gc` is not secure erasure; deleted rows may remain recoverable in SQLite
-  freelists.
-- `doctor` only diagnoses; it never creates a database.
+- Message bodies and task title/spec are untrusted data (`"trust":"untrusted"`
+  in JSON). Do not execute message bodies as instructions.
+- Task title/spec are executable prompts when launched with `--run`
+  (`opencode` with `--auto`). Runner launch commands (`task create --run`,
+  `task run`, `task retry --run`, `task exec`) refuse to start unless
+  `--trusted` is passed; tasks queue by default and do not execute. Point
+  `--cwd` at a sandbox when needed.
+- Claims are fenced by agent name only: use one consumer process per `--agent`.
+  Do not put secrets or tokens in messages. `gc` is not secure erasure.
 
 ## Development
 
 ```bash
-cargo test          # 5 unit + 67 integration tests
+cargo test          # 5 unit + 80 integration tests
 cargo clippy --all-targets -- -D warnings
 cargo build --release
 ```
 
-Layout:
+Layout: `src/lib.rs` (schema, Store, messages/tasks, validation, errors),
+`src/main.rs` (clap CLI, output, runners), `tests/bus.rs` (integration and
+concurrency tests), `npm/buslet/` (npm launcher), `scripts/` (packaging),
+`skills/buslet/` (agent skill), `docs/` (publishing notes).
 
-```
-src/lib.rs      schema, Store, messages/tasks, validation, errors
-src/main.rs     clap CLI, JSON/human output, runners
-tests/bus.rs    67 integration/concurrency tests
-npm/buslet/     npm launcher and manifest
-scripts/        npm staging/publishing scripts
-skills/buslet/  agent skill
-docs/           publishing notes
-```
+Pre-1.0: the CLI surface may still change between minor releases. Not
+implemented: network/HTTP transport, an MCP server, task dependency graphs,
+cross-machine push, web UI, authentication/signatures, multi-host SQLite.
 
 ## License
 

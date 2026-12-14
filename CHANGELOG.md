@@ -1,5 +1,46 @@
 # Changelog
 
+## v0.6.0 — 2026-12-14
+
+- `task create` now queues by default; pass `--run` to launch a runner
+  immediately (`--no-run` is kept as a compatibility flag). Human output now
+  prints the task ID and a `bus task run <id>` hint.
+- Human-readable `inbox`, `log`, `watch` and `task show` output now includes
+  message ULIDs, so messages can be acked/replied to without `--json`.
+- `status --agent <name>` filters pending/claimed detail to one agent.
+- `release` on an already-acked message returns `ALREADY_ACKED` (exit 1)
+  instead of silently succeeding.
+- Request/await timeout errors now consistently report `retryable:false`.
+  `task result` no longer prints the same output tail twice in human output.
+- The first message in a fresh database no longer warns about an unknown
+  recipient; later messages to an agent with no history still warn.
+- Docs/examples: removed the unusable `--model example/model` placeholder and
+  documented the default queue behavior and `--run`.
+- Runner launches (`task create --run`, `task run`, `task retry --run`,
+  `task exec`) now require `--trusted`: task title/spec is an untrusted prompt
+  sent to an auto-approving runner, so execution is refused by default.
+- Hard-timeout reaper now waits for `--hard-timeout` + `--timeout-grace` + the
+  2 s SIGTERM grace window, matching the runner supervisor instead of killing
+  as soon as `--hard-timeout` elapses.
+- `status`, `task list` and `runner list` are now pure reads; expired dispatches
+  are reaped explicitly with the new `bus reap` command (write paths such as
+  `task claim`/`task run` still reap before claiming).
+- Runner process discovery validates the canonical `bus` executable, the exact
+  internal argv shape, zombie/dead process state, and process start time vs
+  dispatch creation time; persisted PID/PGID liveness rejects zombies and
+  reused pre-dispatch PIDs. `runner kill` reports post-kill liveness.
+- `watch` live mode prints a waiting hint to stderr (`watching for new messages
+  after seq N`) and `watch --once` on an empty inbox prints `no messages`;
+  `--since 0` includes history.
+- `task await --timeout` now accepts up to 86400 s instead of 600 s.
+- `task_fail` accepts result-sized reasons (up to 64 KiB), so a long runner
+  output tail no longer leaves a timed-out task stuck in `dispatched`.
+- SQLite busy timeout can be tuned with `BUS_BUSY_TIMEOUT_MS` (default 5000,
+  max 60000).
+- Added `bus task log <id> --follow` (`-f`) to print the initial tail and
+  stream appended runner output until the task reaches a terminal state
+  (human output; not combinable with `--json`).
+
 ## v0.5.3 — 2026-12-14
 
 Packaging-only release. No CLI behavior changes from v0.5.2.
