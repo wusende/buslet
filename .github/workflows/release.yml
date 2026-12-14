@@ -31,10 +31,13 @@ jobs:
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             artifact: buslet-aarch64-unknown-linux-gnu
-          - os: macos-15
+          # macos-15 is the arm64 runner pool, which frequently queues under
+          # capacity constraints. Cross-compile both Darwin targets on the
+          # Intel pool instead (Apple clang can emit arm64 with -arch arm64).
+          - os: macos-15-intel
             target: aarch64-apple-darwin
             artifact: buslet-aarch64-apple-darwin
-          - os: macos-15
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             artifact: buslet-x86_64-apple-darwin
     steps:
