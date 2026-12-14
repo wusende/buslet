@@ -1,6 +1,6 @@
 [package]
 name = "buslet"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 rust-version = "1.89"
 description = "Local SQLite message and task bus for multiple coding-agent CLIs"
@@ -10,7 +10,7 @@ homepage = "https://github.com/wusende/buslet"
 readme = "README.md"
 keywords = ["agents", "cli", "orchestration", "sqlite", "message-bus"]
 categories = ["command-line-utilities", "development-tools"]
-exclude = ["bin/**", "skills/**"]
+exclude = ["bin/**"]
 
 [[bin]]
 name = "bus"

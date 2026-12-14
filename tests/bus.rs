@@ -3518,3 +3518,146 @@ fn task_log_follow_prints_initial_tail_then_appended_output() {
     assert!(stdout.contains("AFTER"), "stdout={stdout}");
     assert_eq!(stdout.matches("BEFORE").count(), 1, "stdout={stdout}");
 }
+
+#[test]
+fn skill_show_and_install() {
+    let (_dir, path, _store) = setup();
+    let output = bin(&path).args(["skill"]).output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("name: buslet"), "stdout={stdout}");
+    assert!(stdout.contains("## 任务 fan-out"), "stdout={stdout}");
+
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join(".claude/skills")).unwrap();
+    std::fs::create_dir_all(home.path().join(".codex/skills")).unwrap();
+    let output = bin(&path)
+        .env("HOME", home.path())
+        .args(["skill", "install"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "skill install failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let installed = home.path().join(".agents/skills/buslet/SKILL.md");
+    assert!(installed.is_file());
+    let expected = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/skills/buslet/SKILL.md"
+    ))
+    .unwrap();
+    assert_eq!(std::fs::read_to_string(&installed).unwrap(), expected);
+    let link = home.path().join(".claude/skills/buslet");
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        std::fs::read_link(&link).unwrap(),
+        home.path().join(".agents/skills/buslet")
+    );
+    assert!(std::fs::symlink_metadata(home.path().join(".codex/skills/buslet")).is_ok());
+
+    let custom = home.path().join("custom-skill");
+    let output = bin(&path)
+        .env("HOME", home.path())
+        .args([
+            "skill",
+            "install",
+            "--no-link",
+            "--dir",
+            custom.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let value = json_stdout(&output);
+    assert_eq!(value["ok"], true);
+    assert!(custom.join("SKILL.md").is_file());
+    assert_eq!(value["links"].as_array().unwrap().len(), 0);
+
+    let output = bin(&path)
+        .env("HOME", home.path())
+        .args(["skill", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let value = json_stdout(&output);
+    assert_eq!(value["name"], "buslet");
+    assert!(value["content"].as_str().unwrap().contains("name: buslet"));
+}
+
+#[test]
+fn skill_uninstall_removes_file_and_matching_symlinks() {
+    let (_dir, path, _store) = setup();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join(".claude/skills")).unwrap();
+    std::fs::create_dir_all(home.path().join(".codex/skills/buslet")).unwrap();
+    let output = bin(&path)
+        .env("HOME", home.path())
+        .args(["skill", "install"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let dest = home.path().join(".agents/skills/buslet");
+    let claude_link = home.path().join(".claude/skills/buslet");
+    assert!(dest.join("SKILL.md").is_file());
+    assert!(std::fs::symlink_metadata(&claude_link).is_ok());
+
+    let output = bin(&path)
+        .env("HOME", home.path())
+        .args(["skill", "uninstall", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let value = json_stdout(&output);
+    assert_eq!(value["removed"], true);
+    assert!(!dest.join("SKILL.md").exists());
+    assert!(!dest.exists());
+    assert!(std::fs::symlink_metadata(&claude_link).is_err());
+    // A real directory that was not created by install must be preserved.
+    assert!(home.path().join(".codex/skills/buslet").is_dir());
+    assert_eq!(value["unlinked"].as_array().unwrap().len(), 1);
+    assert_eq!(value["skipped"].as_array().unwrap().len(), 1);
+
+    let output = bin(&path)
+        .env("HOME", home.path())
+        .args(["skill", "uninstall"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("not installed"), "stdout={stdout}");
+}
+
+#[test]
+fn skill_uninstall_custom_dir() {
+    let (_dir, path, _store) = setup();
+    let home = tempfile::tempdir().unwrap();
+    let custom = home.path().join("custom-skill");
+    let output = bin(&path)
+        .env("HOME", home.path())
+        .args([
+            "skill",
+            "install",
+            "--no-link",
+            "--dir",
+            custom.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(custom.join("SKILL.md").is_file());
+    let output = bin(&path)
+        .env("HOME", home.path())
+        .args(["skill", "uninstall", "--dir", custom.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(!custom.exists());
+}

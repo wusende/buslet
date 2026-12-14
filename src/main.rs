@@ -14,6 +14,8 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+const SKILL_MD: &str = include_str!("../skills/buslet/SKILL.md");
+
 #[derive(Debug, Parser)]
 #[command(
     name = "bus",
@@ -80,6 +82,43 @@ enum Commands {
     Doctor,
     /// Reap expired dispatches and leases (write operation)
     Reap,
+    /// Show or install the bundled agent skill
+    Skill(SkillArgs),
+}
+
+#[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true)]
+struct SkillArgs {
+    #[command(subcommand)]
+    command: Option<SkillCommands>,
+}
+
+#[derive(Debug, Subcommand)]
+enum SkillCommands {
+    /// Print the bundled agent skill
+    Show,
+    /// Install the skill into ~/.agents/skills/buslet and link existing CLIs
+    Install(SkillInstallArgs),
+    /// Remove the installed skill and its symlinks
+    Uninstall(SkillUninstallArgs),
+}
+
+#[derive(Debug, Args)]
+struct SkillInstallArgs {
+    /// Skip symlinking into existing Claude Code / Codex / opencode skill dirs
+    #[arg(long = "no-link")]
+    no_link: bool,
+
+    /// Directory to write SKILL.md into (default: ~/.agents/skills/buslet)
+    #[arg(long)]
+    dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct SkillUninstallArgs {
+    /// Directory the skill was installed into (default: ~/.agents/skills/buslet)
+    #[arg(long)]
+    dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -1374,6 +1413,151 @@ fn run(cli: Cli, wants_json: bool) -> Result<(), BusError> {
                 println!("reaped {reaped}");
             }
         }
+        Commands::Skill(args) => match args.command {
+            Some(SkillCommands::Install(args)) => {
+                let home = PathBuf::from(
+                    std::env::var_os("HOME").ok_or(BusError::Invalid("HOME is not set".into()))?,
+                );
+                let dest_dir = args
+                    .dir
+                    .unwrap_or_else(|| home.join(".agents/skills/buslet"));
+                fs::create_dir_all(&dest_dir)?;
+                let path = dest_dir.join("SKILL.md");
+                fs::write(&path, SKILL_MD)?;
+                let mut links = Vec::new();
+                let mut skipped = Vec::new();
+                if !args.no_link {
+                    for cli_dir in [
+                        home.join(".claude/skills"),
+                        home.join(".codex/skills"),
+                        home.join(".config/opencode/skills"),
+                    ] {
+                        if !cli_dir.is_dir() {
+                            continue;
+                        }
+                        let target = cli_dir.join("buslet");
+                        if target.is_symlink() {
+                            let _ = fs::remove_file(&target);
+                        } else if target.exists() {
+                            skipped.push(target.display().to_string());
+                            continue;
+                        }
+                        #[cfg(unix)]
+                        {
+                            std::os::unix::fs::symlink(&dest_dir, &target)?;
+                            links.push(target.display().to_string());
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            let _ = target;
+                        }
+                    }
+                }
+                if json_mode {
+                    print_json(&json!({
+                        "ok": true,
+                        "path": path.display().to_string(),
+                        "links": links,
+                        "skipped": skipped
+                    }));
+                } else {
+                    println!("installed {}", path.display());
+                    for link in &links {
+                        println!("linked {link} -> {}", dest_dir.display());
+                    }
+                    for item in &skipped {
+                        println!("skip {item} (exists and is not a symlink)");
+                    }
+                }
+            }
+            Some(SkillCommands::Uninstall(args)) => {
+                let home = PathBuf::from(
+                    std::env::var_os("HOME").ok_or(BusError::Invalid("HOME is not set".into()))?,
+                );
+                let dest_dir = args
+                    .dir
+                    .unwrap_or_else(|| home.join(".agents/skills/buslet"));
+                let dest_canon = fs::canonicalize(&dest_dir).ok();
+                let mut unlinked = Vec::new();
+                let mut skipped = Vec::new();
+                for cli_dir in [
+                    home.join(".claude/skills"),
+                    home.join(".codex/skills"),
+                    home.join(".config/opencode/skills"),
+                ] {
+                    let target = cli_dir.join("buslet");
+                    if target.is_symlink() {
+                        let link_target = fs::read_link(&target)?;
+                        let resolved = if link_target.is_absolute() {
+                            link_target.clone()
+                        } else {
+                            cli_dir.join(&link_target)
+                        };
+                        let matches = link_target == dest_dir
+                            || fs::canonicalize(&resolved).ok() == dest_canon
+                            || resolved == dest_dir;
+                        if matches {
+                            fs::remove_file(&target)?;
+                            unlinked.push(target.display().to_string());
+                        } else {
+                            skipped.push(target.display().to_string());
+                        }
+                    } else if target.exists() {
+                        skipped.push(target.display().to_string());
+                    }
+                }
+                let path = dest_dir.join("SKILL.md");
+                let removed = if path.exists() {
+                    fs::remove_file(&path)?;
+                    true
+                } else {
+                    false
+                };
+                if dest_dir.is_dir()
+                    && fs::read_dir(&dest_dir)
+                        .map(|mut entries| entries.next().is_none())
+                        .unwrap_or(false)
+                {
+                    let _ = fs::remove_dir(&dest_dir);
+                }
+                if json_mode {
+                    print_json(&json!({
+                        "ok": true,
+                        "path": path.display().to_string(),
+                        "removed": removed,
+                        "unlinked": unlinked,
+                        "skipped": skipped
+                    }));
+                } else if removed {
+                    println!("removed {}", path.display());
+                    for link in &unlinked {
+                        println!("unlinked {link}");
+                    }
+                    for item in &skipped {
+                        println!("skip {item} (not a buslet skill symlink)");
+                    }
+                } else {
+                    println!("not installed: {}", path.display());
+                    for link in &unlinked {
+                        println!("unlinked {link}");
+                    }
+                    for item in &skipped {
+                        println!("skip {item} (not a buslet skill symlink)");
+                    }
+                }
+            }
+            _ => {
+                if json_mode {
+                    print_json(&json!({
+                        "ok": true,
+                        "name": "buslet",
+                        "content": SKILL_MD
+                    }));
+                } else {
+                    print!("{SKILL_MD}");
+                }
+            }
+        },
         Commands::Task(args) => match args.command {
             TaskCommands::Create(args) => {
                 let args = *args;

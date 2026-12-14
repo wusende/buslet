@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.6.1 — 2026-12-15
+
+- Added `bus skill`, `bus skill install` and `bus skill uninstall`: the
+  installed binary embeds `skills/buslet/SKILL.md`, installs/removes it under
+  `~/.agents/skills/buslet`, and links/unlinks existing Claude Code / Codex /
+  opencode skill directories. Real directories that were not created by
+  install are left untouched.
+- Added `scripts/install-skill.sh` for source checkouts and documented quick
+  skill install in both READMEs.
+
 ## v0.6.0 — 2026-12-14
 
 - `task create` now queues by default; pass `--run` to launch a runner

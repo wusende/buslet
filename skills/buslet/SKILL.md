@@ -8,8 +8,10 @@ description: "本机 bus（buslet）：多 agent 跨 CLI 消息/任务编排（s
 `bus` 是 Rust + SQLite 单二进制，库默认 `~/.agents/bus/bus.db`，无守护进程、无网络、pull-only。
 消息/任务只有主动查询时才可见；发送者不能唤醒另一个 agent。
 
-完整文档：仓库根目录的 `README.md`。把本文件复制到 agent 的 skills 目录
-（例如 `~/.agents/skills/buslet/SKILL.md`）即可使用。
+完整文档：仓库根目录的 `README.md`。安装：运行 `bus skill install`（写入
+`~/.agents/skills/buslet/SKILL.md`，并链接已有 Claude Code / Codex / opencode
+skills 目录），卸载用 `bus skill uninstall`，或手动复制本文件到
+`~/.agents/skills/buslet/SKILL.md`。
 
 ## 什么时候用
 
