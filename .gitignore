@@ -1,0 +1,16 @@
+# Build output
+/target/
+/bin/bus
+
+# Local runtime state: databases, WAL files and runner logs
+*.db
+*.db-wal
+*.db-shm
+/logs/
+
+# Local review transcripts that are not part of the public history
+/audit/local/
+
+# Editor / OS noise
+.DS_Store
+*.swp
