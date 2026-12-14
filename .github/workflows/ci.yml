@@ -24,8 +24,8 @@ jobs:
         run: cargo test --locked --all-targets
 
   portability:
-    name: check (macos-latest)
-    runs-on: macos-latest
+    name: check (macos-15)
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
