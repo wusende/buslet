@@ -40,8 +40,8 @@ bus init
 bus doctor
 ```
 
-默认数据库是 `~/.agents/bus/bus.db`，可用 `--db <path>` 覆盖。`bus init` 幂等，并把
-v1–v7 的 schema 迁移到当前版本。
+默认数据库是 `~/.agents/bus/bus.db`，可用 `--db <path>` 覆盖。`bus init` 幂等，
+把旧 schema 迁移到 v7（v1–v3 迁移有测试覆盖）。
 
 ### 平台支持
 

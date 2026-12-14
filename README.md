@@ -48,8 +48,8 @@ bus doctor
 ```
 
 The default database is `~/.agents/bus/bus.db`; pass `--db <path>` to use
-another one. `bus init` is idempotent and applies schema migrations from v1
-through v7.
+another one. `bus init` is idempotent and migrates older schemas up to v7
+(v1–v3 migrations are covered by tests).
 
 ### Platform support
 

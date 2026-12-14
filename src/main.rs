@@ -7,7 +7,7 @@ use clap::{Args, CommandFactory, Parser, Subcommand, error::ErrorKind};
 use serde_json::json;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -2835,12 +2835,21 @@ fn start_task_runner(
 }
 
 fn read_log_tail(path: &Path, max_bytes: usize) -> String {
-    let raw = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(_) => return String::new(),
+    let Ok(mut file) = fs::File::open(path) else {
+        return String::new();
     };
-    let start = raw.len().saturating_sub(max_bytes);
-    let text = String::from_utf8_lossy(&raw[start..]).into_owned();
+    let Ok(len) = file.metadata().map(|meta| meta.len()) else {
+        return String::new();
+    };
+    let start = len.saturating_sub(max_bytes as u64);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut raw = Vec::with_capacity(max_bytes.min(len as usize));
+    if file.take(max_bytes as u64).read_to_end(&mut raw).is_err() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&raw).into_owned();
     strip_ansi(&text)
 }
 
