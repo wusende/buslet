@@ -1,0 +1,154 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Build on 22.04 so the glibc floor stays old enough for Debian 12 /
+          # Ubuntu 22.04. keysink uses the same split for its Linux legs.
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            artifact: buslet-x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            artifact: buslet-aarch64-unknown-linux-gnu
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact: buslet-aarch64-apple-darwin
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            artifact: buslet-x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: package
+        run: |
+          dir="target/${{ matrix.target }}/release"
+          tar -C "$dir" -czf "${{ matrix.artifact }}.tar.gz" bus
+          sha256sum "${{ matrix.artifact }}.tar.gz" > "${{ matrix.artifact }}.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            ${{ matrix.artifact }}.*
+
+  release:
+    name: GitHub release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: buslet-*
+          path: dist
+          merge-multiple: true
+      - name: extract changelog section
+        id: changelog
+        run: |
+          section=$(awk -v tag="## ${GITHUB_REF_NAME}" '
+            index($0, tag) == 1 { found = 1; next }
+            found && /^## / { exit }
+            found { print }
+          ' CHANGELOG.md)
+          if [ -z "$section" ]; then
+            echo "CHANGELOG.md has no '${GITHUB_REF_NAME}' section" >&2
+            exit 1
+          fi
+          {
+            echo "body<<CHANGELOG_EOF"
+            printf '%s\n' "$section"
+            echo "CHANGELOG_EOF"
+          } >> "$GITHUB_OUTPUT"
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          body: ${{ steps.changelog.outputs.body }}
+
+  crates:
+    name: publish crates.io
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/') && vars.CRATES_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # OIDC token exchanged for a short-lived crates.io token
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: check registry
+        id: gate
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "tag $GITHUB_REF_NAME does not match Cargo.toml version $version" >&2
+            exit 1
+          fi
+          status=0
+          curl -sf -A "buslet-release-ci" \
+            "https://crates.io/api/v1/crates/buslet/$version" >/dev/null || status=$?
+          case "$status" in
+            0)  echo "skip buslet@$version (already published)" ;;
+            22) echo "publish=true" >> "$GITHUB_OUTPUT" ;;
+            *)  echo "crates.io API unreachable (curl exit $status); refusing to guess" >&2
+                exit 1 ;;
+          esac
+      - uses: rust-lang/crates-io-auth-action@v1
+        if: steps.gate.outputs.publish == 'true'
+        id: auth
+      - name: publish
+        if: steps.gate.outputs.publish == 'true'
+        run: cargo publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  npm:
+    name: publish npm
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/') && vars.NPM_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # OIDC trusted publishing + provenance
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: buslet-*
+          path: npm-artifacts
+          merge-multiple: true
+      - name: stage package
+        run: bash scripts/npm-pack.sh --from-artifacts npm-artifacts
+      - name: publish
+        run: bash scripts/npm-publish.sh

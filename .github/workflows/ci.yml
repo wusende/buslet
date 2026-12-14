@@ -49,3 +49,10 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: build release
         run: cargo build --locked --release
+      - name: npm package checks
+        run: |
+          bash -n scripts/npm-pack.sh
+          bash -n scripts/npm-publish.sh
+          node --check npm/buslet/bin/bus.js
+          node -e "JSON.parse(require('node:fs').readFileSync('npm/buslet/package.json', 'utf8'))"
+          bash scripts/npm-pack.sh --check-version

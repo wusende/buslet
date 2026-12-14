@@ -1,0 +1,40 @@
+{
+  "name": "buslet",
+  "version": "0.5.1",
+  "description": "Small local SQLite message and task bus for coding-agent CLIs: pull-only queues, leases, dispatch IDs, no daemon.",
+  "license": "MIT",
+  "author": "wusende",
+  "homepage": "https://github.com/wusende/buslet#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wusende/buslet.git"
+  },
+  "bugs": {
+    "url": "https://github.com/wusende/buslet/issues"
+  },
+  "keywords": [
+    "ai-agents",
+    "agent-orchestration",
+    "message-bus",
+    "task-queue",
+    "sqlite",
+    "cli",
+    "claude-code",
+    "codex",
+    "opencode",
+    "omp"
+  ],
+  "bin": {
+    "bus": "bin/bus.js"
+  },
+  "files": [
+    "bin/bus.js",
+    "vendor/"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

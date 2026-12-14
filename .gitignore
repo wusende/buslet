@@ -8,6 +8,9 @@
 *.db-shm
 /logs/
 
+# Staged npm package (scripts/npm-pack.sh); regenerated, never committed
+npm/dist/
+
 # Editor / OS noise
 .DS_Store
 *.swp

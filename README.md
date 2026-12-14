@@ -47,6 +47,15 @@ bus init
 bus doctor
 ```
 
+From registries, once published:
+
+```bash
+cargo install buslet
+npm install -g buslet
+```
+
+Both install a `bus` binary. Release/publishing setup: [docs/publishing.md](docs/publishing.md).
+
 The default database is `~/.agents/bus/bus.db`; pass `--db <path>` to use
 another one. `bus init` is idempotent and migrates older schemas up to v7
 (v1–v3 migrations are covered by tests).
@@ -327,6 +336,10 @@ Layout:
 src/lib.rs      schema, Store, messages/tasks, validation, errors
 src/main.rs     clap CLI, JSON/human output, runners
 tests/bus.rs    67 integration/concurrency tests
+npm/buslet/     npm launcher and manifest
+scripts/        npm staging/publishing scripts
+skills/buslet/  agent skill
+docs/           publishing notes
 ```
 
 ## License

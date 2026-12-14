@@ -40,6 +40,15 @@ bus init
 bus doctor
 ```
 
+发布到 registry 后也可以：
+
+```bash
+cargo install buslet
+npm install -g buslet
+```
+
+两者都会安装 `bus` 二进制。发版/发布流程见 [docs/publishing.md](docs/publishing.md)。
+
 默认数据库是 `~/.agents/bus/bus.db`，可用 `--db <path>` 覆盖。`bus init` 幂等，
 把旧 schema 迁移到 v7（v1–v3 迁移有测试覆盖）。
 
@@ -286,6 +295,10 @@ cargo build --release
 src/lib.rs      schema、Store、消息/任务、校验、错误
 src/main.rs     clap CLI、JSON/人类输出、runner
 tests/bus.rs    67 个集成/并发测试
+npm/buslet/     npm 启动壳与清单
+scripts/        npm 打包/发布脚本
+skills/buslet/  agent skill
+docs/           发布说明
 ```
 
 ## 许可证
