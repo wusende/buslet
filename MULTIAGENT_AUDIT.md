@@ -37,9 +37,9 @@
 
 | 角色 | 模型 | task / dispatch | 用时 | 结论等级 |
 |---|---|---|---|---|
-| auditor-orch | `opencode-go/deepseek-v4.1-flash` | `01M9DEM83DSFPJNDC2WW6P6716` / `01M9DEM83EXSVPJP9GR8JAKKHH` | 11m29s | 不顺畅 |
-| auditor-msg | `opencode-go/glm-5.3-flash` | `01M9DEM83P6QJA5GCRM5CXZ2B2` / `01M9DEM83QM5NDMYSW4E78N4Y5` | 7m07s | 基本顺畅 |
-| auditor-core | `opencode-go/gpt-6-luna` | `01M9DEM83WV173YW25V77Z2QAP` / `01M9DEM83YR8MQFRRZG783BBGG` | 5m43s | 有条件可用 |
+| auditor-orch | `model-a` | `01M9DEM83DSFPJNDC2WW6P6716` / `01M9DEM83EXSVPJP9GR8JAKKHH` | 11m29s | 不顺畅 |
+| auditor-msg | `model-b` | `01M9DEM83P6QJA5GCRM5CXZ2B2` / `01M9DEM83QM5NDMYSW4E78N4Y5` | 7m07s | 基本顺畅 |
+| auditor-core | `model-c` | `01M9DEM83WV173YW25V77Z2QAP` / `01M9DEM83YR8MQFRRZG783BBGG` | 5m43s | 有条件可用 |
 
 **dogfood 的直接结论**：`task create`（默认 `--runner opencode`）确实能一条命令拉起真实 worker，3 个并发、不同模型、不同任务都能跑完；`runner list` 能看到 pid/模型/日志；消息通知闭环可用。问题全部集中在**任务生命周期的后半段**。
 
@@ -239,10 +239,10 @@ $ bus runner list --json
 bus --db /tmp/opencode/buslet-audit/bus.db task create \
   --agent coord --owner auditor-orch \
   --title "审计：多agent编排是否顺手（编排者视角）" \
-  --model opencode-go/deepseek-v4.1-flash \
+  --model model-a \
   --cwd <repo> \
   --body-file /tmp/opencode/buslet-audit/prompts/auditor-orch.md --json
-# auditor-msg / auditor-core 同构，模型分别为 glm-5.3-flash / gpt-6-luna
+# auditor-msg / auditor-core 同构，模型分别为 model-b / model-c
 ```
 
 - 原始报告（完整摩擦点、命令输出、修复建议）：

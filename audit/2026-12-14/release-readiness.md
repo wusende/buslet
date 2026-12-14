@@ -1,7 +1,9 @@
 # buslet v0.5.1 发布前审计
 
 - 日期：2026-12-14
-- 对象：`<repo>`，`bus 0.5.1` / schema v7
+- 对象：`<repo>`，`buslet 0.5.1` / schema v7
+- 仓库：`wusende/buslet`。旧的 `wusende/agent-bus` 与含 P0 的 v0.5.0 tag 已删除，
+  当前仓库从干净的 v0.5.1 历史开始。
 - 范围：开源发布就绪（正确性、并发、进程生命周期、安全边界、文档一致性、打包与许可）
 - 结论：**v0.5.0 不可用；v0.5.1 在修复下列 P0/P1 后可以发布。** 两路独立审计 + 协调者复核，
   共发现 2 个 P0、多个 P1。所有 P0 已修复并有回归测试；P1 已修或明确写入限制。
@@ -75,7 +77,7 @@
 - [x] P0/P1 修复 + 回归测试（5 unit + 67 integration）
 - [x] 推送 `v0.5.1`；`v0.5.0` 含 P0，README/CHANGELOG 已标注弃用
 - [x] GitHub Actions：Linux 测试、macOS 编译检查、fmt/clippy/release build 全绿
-- [ ] GitHub Release：当前 keysink GitHub token 无 releases 写权限（403），需在网页创建或换有 `contents: write` 的凭证
+- [ ] GitHub Release：当前 GitHub API token 无 releases 写权限（403），需在网页创建或换有 `contents: write` 的凭证
 
 ## 残留风险（非阻断）
 

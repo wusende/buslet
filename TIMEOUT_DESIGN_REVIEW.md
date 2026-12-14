@@ -5,9 +5,9 @@
 - 方式：用 `bus task create` 启动 3 个独立评审 agent，分别从**成本**、**可靠性**、**编排/UX** 三个视角出方案；协调者汇总。
 - 原始报告：`audit/timeout-2026-12-09/reviewer-{cost,reliability,ux}.md`
 - 参与 agent：
-  - `reviewer-cost`（deepseek-v4.1-flash，成本/浪费）
-  - `reviewer-reliability`（glm-5.3-flash，可靠性/安全）
-  - `reviewer-ux`（gpt-6-luna，编排/UX）
+  - `reviewer-cost`（model-a，成本/浪费）
+  - `reviewer-reliability`（model-b，可靠性/安全）
+  - `reviewer-ux`（model-c，编排/UX）
 - 3 个任务均以 `--timeout 900 --timeout-grace 120` 启动，全部正常完成。
 
 ---
