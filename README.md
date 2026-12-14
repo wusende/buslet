@@ -279,6 +279,13 @@ bus send --agent codex --to omp --kind task --body-file - <<'EOF'
 EOF
 ```
 
+### Agent skill
+
+`skills/buslet/SKILL.md` is a ready-to-copy skill for agent CLIs. It covers the
+turn-boundary workflow, task fan-out, timeout semantics and the security model.
+Copy it into your agent's skills directory (for example
+`~/.agents/skills/buslet/SKILL.md`).
+
 `BUS_OPENCODE_BIN`, `BUS_CLAUDE_BIN` and `BUS_CODEX_BIN` override runner
 executables. `BUS_NO_RUN=1` forces task creation to queue without starting a
 runner.
@@ -320,8 +327,6 @@ Layout:
 src/lib.rs      schema, Store, messages/tasks, validation, errors
 src/main.rs     clap CLI, JSON/human output, runners
 tests/bus.rs    67 integration/concurrency tests
-DESIGN.md       historical pre-implementation design
-audit/          historical dogfooding and timeout reviews
 ```
 
 ## License

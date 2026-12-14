@@ -8,9 +8,6 @@
 *.db-shm
 /logs/
 
-# Local review transcripts that are not part of the public history
-/audit/local/
-
 # Editor / OS noise
 .DS_Store
 *.swp

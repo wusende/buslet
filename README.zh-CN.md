@@ -248,6 +248,12 @@ bus send --agent codex --to omp --kind task --body-file - <<'EOF'
 EOF
 ```
 
+### Agent skill
+
+`skills/buslet/SKILL.md` 是可直接复制的 agent skill，包含 turn 边界、任务 fan-out、
+timeout 语义和安全模型。复制到 agent 的 skills 目录即可（例如
+`~/.agents/skills/buslet/SKILL.md`）。
+
 `BUS_OPENCODE_BIN` / `BUS_CLAUDE_BIN` / `BUS_CODEX_BIN` 可覆盖 runner 可执行文件；
 `BUS_NO_RUN=1` 强制只入队、不启动 runner。
 
@@ -280,8 +286,6 @@ cargo build --release
 src/lib.rs      schema、Store、消息/任务、校验、错误
 src/main.rs     clap CLI、JSON/人类输出、runner
 tests/bus.rs    67 个集成/并发测试
-DESIGN.md       历史设计稿
-audit/          历史 dogfood / timeout 评审
 ```
 
 ## 许可证
