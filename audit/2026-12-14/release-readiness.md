@@ -75,7 +75,7 @@
 - [x] CI：ubuntu 测试、macOS 编译检查、fmt/clippy/release build
 - [x] 无密钥、无本机绝对路径、无 ANSI 脏数据进入提交
 - [x] P0/P1 修复 + 回归测试（5 unit + 67 integration）
-- [x] 推送 `v0.5.1`；`v0.5.0` 含 P0，README/CHANGELOG 已标注弃用
+- [x] 推送 `v0.5.1`；`v0.5.0` 含 P0，CHANGELOG 已标注为内部预发布、不可用
 - [x] GitHub Actions：Linux 测试、macOS 编译检查、fmt/clippy/release build 全绿
 - [ ] GitHub Release：当前 GitHub API token 无 releases 写权限（403），需在网页创建或换有 `contents: write` 的凭证
 
