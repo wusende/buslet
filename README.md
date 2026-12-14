@@ -51,7 +51,7 @@ From registries, once published:
 
 ```bash
 cargo install buslet
-npm install -g buslet
+npm install -g @wusende/buslet
 ```
 
 Both install a `bus` binary. Release/publishing setup: [docs/publishing.md](docs/publishing.md).

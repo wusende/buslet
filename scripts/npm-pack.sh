@@ -10,6 +10,10 @@
 #   scripts/npm-pack.sh --from-artifacts DIR   # use the archives uploaded by CI
 #   scripts/npm-pack.sh --check-version        # only assert the manifests agree (CI)
 #
+# On networks where github.com is unreachable, point BUSLET_RELEASE_BASE at a
+# release mirror that takes a full GitHub URL as its path (for example
+# https://ghfast.top); it is prepended to the canonical release URL.
+#
 # Cargo.toml is the only place the version is written: staging stamps it into the
 # built manifest and writes it back into the tracked one, and --check-version
 # keeps that committed copy honest (CI's write-back never reaches the repo).
@@ -18,7 +22,7 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 usage() {
-  sed -n '2,16p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 mode=release
@@ -98,7 +102,17 @@ if [ "$mode" = target ]; then
   [ -n "$host" ] || { echo "cannot determine host triple (rustc -vV)" >&2; exit 1; }
 fi
 
-echo "staging buslet $version for npm (source: $mode)"
+# The canonical release URL, optionally fronted by a mirror such as
+# https://ghfast.top (which expects the whole GitHub URL as its path).
+release_base=
+if [ "$mode" = release ]; then
+  release_base="https://github.com/wusende/buslet/releases/download/v$version"
+  if [ -n "${BUSLET_RELEASE_BASE:-}" ]; then
+    release_base="${BUSLET_RELEASE_BASE%/}/$release_base"
+  fi
+fi
+
+echo "staging buslet $version for npm (source: $mode${release_base:+ via $release_base})"
 
 for entry in "${platforms[@]}"; do
   IFS='|' read -r slug target bin <<<"$entry"
@@ -131,7 +145,7 @@ for entry in "${platforms[@]}"; do
       cp "$tmp/$slug/$bin" "$dest/$bin"
       ;;
     release)
-      base="https://github.com/wusende/buslet/releases/download/v$version"
+      base="$release_base"
       curl -fsSL --retry 3 --retry-delay 2 -o "$tmp/$asset" "$base/$asset"
       curl -fsSL --retry 3 --retry-delay 2 -o "$tmp/$asset.sha256" "$base/$asset.sha256"
 
@@ -182,7 +196,7 @@ NPM_DIST=$dist NPM_VERSION=$version NPM_ALLOW_PARTIAL=$([ "$partial" = true ] &&
   const problems = [];
 
   const pkg = JSON.parse(fs.readFileSync(path.join(pkgDir, "package.json"), "utf8"));
-  if (pkg.name !== "buslet") problems.push(`package.json says ${pkg.name}`);
+  if (pkg.name !== "@wusende/buslet") problems.push(`package.json says ${pkg.name}`);
   if (pkg.version !== version) problems.push(`version ${pkg.version} != ${version}`);
   if (pkg.optionalDependencies) problems.push("optionalDependencies must be empty (binaries are bundled)");
   if (!fs.existsSync(path.join(pkgDir, "bin", "bus.js"))) problems.push("bin/bus.js is missing");
@@ -206,5 +220,5 @@ NPM_DIST=$dist NPM_VERSION=$version NPM_ALLOW_PARTIAL=$([ "$partial" = true ] &&
     process.exit(1);
   }
   const kind = allowPartial ? "partial: local platform only" : "all platforms";
-  console.log(`ok: buslet@${version}, ${kind}, ${present.length}/4 platforms, ${(total / 1048576).toFixed(1)} MB unpacked`);
+  console.log(`ok: @wusende/buslet@${version}, ${kind}, ${present.length}/4 platforms, ${(total / 1048576).toFixed(1)} MB unpacked`);
 '

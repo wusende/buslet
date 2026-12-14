@@ -1,10 +1,20 @@
 # Changelog
 
+## v0.5.3 — 2026-12-14
+
+Packaging-only release. No CLI behavior changes from v0.5.2.
+
+- Renamed the npm package to `@wusende/buslet`; the registry rejects unscoped
+  `buslet` as too similar to the existing `buble` package.
+- `scripts/npm-pack.sh` can pull release assets through a mirror with
+  `BUSLET_RELEASE_BASE` when `github.com` is unreachable, and documents the
+  scoped package name in its staged-package check.
+
 ## v0.5.2 — 2026-12-14
 
 First crates.io / npm release. No CLI behavior changes from v0.5.1.
 
-- Added `cargo install buslet` and `npm install -g buslet` packaging.
+- Added `cargo install buslet` and `npm install -g @wusende/buslet` packaging.
 - Added a tag-driven release workflow: Linux x64/arm64 and macOS x64/arm64
   binaries, GitHub Release assets, crates.io and npm trusted publishing.
 - Added `docs/publishing.md` and the agent skill at `skills/buslet/SKILL.md`.

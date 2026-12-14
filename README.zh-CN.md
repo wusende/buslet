@@ -44,7 +44,7 @@ bus doctor
 
 ```bash
 cargo install buslet
-npm install -g buslet
+npm install -g @wusende/buslet
 ```
 
 两者都会安装 `bus` 二进制。发版/发布流程见 [docs/publishing.md](docs/publishing.md)。

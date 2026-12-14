@@ -54,7 +54,7 @@ if (isMusl()) {
 const BIN = path.join(__dirname, "..", "vendor", KEY, "bus");
 
 if (!fs.existsSync(BIN)) {
-  bail(`${BIN} is missing (corrupt install? try: npm rebuild buslet)`);
+  bail(`${BIN} is missing (corrupt install? try: npm rebuild @wusende/buslet)`);
 }
 
 const child = spawn(BIN, process.argv.slice(2), {
