@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.5.2 — 2026-12-14
+
+First crates.io / npm release. No CLI behavior changes from v0.5.1.
+
+- Added `cargo install buslet` and `npm install -g buslet` packaging.
+- Added a tag-driven release workflow: Linux x64/arm64 and macOS x64/arm64
+  binaries, GitHub Release assets, crates.io and npm trusted publishing.
+- Added `docs/publishing.md` and the agent skill at `skills/buslet/SKILL.md`.
+
 ## v0.5.1 — 2026-12-14
 
 First public release. Includes security hardening from the pre-release audit.

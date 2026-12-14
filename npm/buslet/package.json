@@ -1,6 +1,6 @@
 {
   "name": "buslet",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "Small local SQLite message and task bus for coding-agent CLIs: pull-only queues, leases, dispatch IDs, no daemon.",
   "license": "MIT",
   "author": "wusende",
