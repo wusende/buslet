@@ -27,8 +27,7 @@ Agent CLI 擅长执行命令，却不擅长互相说话：没有共享事件循�
 
 ## 安装
 
-从源码构建（Rust 1.89+）。请使用 v0.5.1 或更高版本：v0.5.0 有严重的
-`runner kill` 全杀 bug，不要使用。
+从源码构建（Rust 1.89+）：
 
 ```bash
 git clone https://github.com/wusende/buslet.git

@@ -2,7 +2,7 @@
 
 ## v0.5.1 — 2026-12-14
 
-Security hardening from the pre-release audit. v0.5.0 must not be used.
+First public release. Includes security hardening from the pre-release audit.
 
 - `runner kill <dispatch>` now stops only that dispatch; it used to iterate the
   whole live snapshot and kill every runner in the database.
@@ -25,11 +25,12 @@ Security hardening from the pre-release audit. v0.5.0 must not be used.
 
 ## v0.5.0 — 2026-12-14
 
-First public release.
+Internal pre-release; not published. Superseded by v0.5.1 (it contains the
+P0 runner-kill and PID-validation bugs listed above).
 
 A local SQLite message and task bus for multiple coding-agent CLIs. No daemon,
-no network, no server: every command opens the database, does one transaction,
-and exits.
+no network, no server: most commands open the database, run one transaction,
+and exit.
 
 - Messages: `send` / `inbox` / `ack` / `reply` / `release` / `touch`, with
   at-least-once claims, leases, retry/dead-letter handling and idempotent

@@ -34,8 +34,7 @@ with the parent turn. buslet is the smallest layer that fixes that:
 
 ## Install
 
-From source (Rust 1.89+). Use v0.5.1 or later: v0.5.0 contains a critical
-runner-kill bug and must not be used.
+From source (Rust 1.89+):
 
 ```bash
 git clone https://github.com/wusende/buslet.git
