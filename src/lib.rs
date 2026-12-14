@@ -1,6 +1,6 @@
 //! buslet v0: a local SQLite message bus for multiple coding-agent CLIs.
 //!
-//! Design and review decisions live in `DESIGN.md` and `REVIEW.md`.
+//! Design notes live in `DESIGN.md`; usage and behavior live in `README.md`.
 
 use chrono::{SecondsFormat, TimeZone, Utc};
 use rusqlite::{

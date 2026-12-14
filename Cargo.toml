@@ -10,7 +10,7 @@ homepage = "https://github.com/wusende/buslet"
 readme = "README.md"
 keywords = ["agents", "cli", "orchestration", "sqlite", "message-bus"]
 categories = ["command-line-utilities", "development-tools"]
-exclude = ["audit/**", "bin/**", "MULTIAGENT_AUDIT.md", "TIMEOUT_DESIGN_REVIEW.md"]
+exclude = ["audit/**", "bin/**"]
 
 [[bin]]
 name = "bus"

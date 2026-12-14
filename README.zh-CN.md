@@ -266,8 +266,6 @@ EOF
 - `gc` 不是安全擦除；删除的数据仍可能在 SQLite freelist 中恢复。
 - `doctor` 只诊断，不建库；缺库时退出 1，提示 `bus init`。
 
-漏洞报告流程见 [SECURITY.md](SECURITY.md)。
-
 ## 开发与测试
 
 ```bash
@@ -282,9 +280,8 @@ cargo build --release
 src/lib.rs      schema、Store、消息/任务、校验、错误
 src/main.rs     clap CLI、JSON/人类输出、runner
 tests/bus.rs    67 个集成/并发测试
-DESIGN.md       评审前设计
-REVIEW.md       三份评审的结论与采纳决定
-audit/          dogfood 与 timeout 设计审计
+DESIGN.md       历史设计稿
+audit/          历史 dogfood / timeout 评审
 ```
 
 ## 许可证

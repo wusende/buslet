@@ -1,9 +1,9 @@
 # buslet v0 — 设计规格（评审稿）
 
-> **状态：评审前版本。** 最终采纳/修正见 `REVIEW.md`；实现以 `README.md` 与代码为准。
+> **状态：历史设计稿。** 实现以 `README.md` 与代码为准。
 > 目标：给本机多个 CLI agent（omp / Codex / Claude Code / opencode / pi）提供中立的跨进程消息总线。
 > 形态：Rust 单二进制 + SQLite，`~/tools/builtin/buslet`，命令名 `bus`。
-> 本文件是实现前评审对象；评审结论写入 `REVIEW.md`，规格改动再更新本文件。
+> 本文件保留实现前的设计背景；后续规格改动以 README 和代码为准。
 
 ## 1. 问题与边界
 
@@ -22,11 +22,8 @@
   Cargo.toml
   README.md
   DESIGN.md
-  REVIEW.md
   src/main.rs        # clap CLI
   src/lib.rs         # 公开核心 API（供测试与后续复用）
-  src/db.rs          # schema、连接、claim 事务
-  src/model.rs       # Message、状态、JSON 结构
   tests/bus.rs       # 集成/并发测试
   bin/bus            # release 构建产物（安装时复制）
 ```

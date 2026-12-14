@@ -3,7 +3,7 @@
 - 审计员：`auditor-orch`
 - 对象：`<repo>`，已安装 `bus 0.3.0`（schema v4）
 - 方式：只读源码 + 只操作临时库 `/tmp/opencode/buslet-audit/scratch-orch.db`；自动执行用自写 stub（`BUS_OPENCODE_BIN=/tmp/opencode/buslet-audit/fake-opencode-orch.sh`），未创建真实模型 runner，未触碰 `~/.agents/bus/bus.db`（只按任务要求向协调者发 start/done 状态消息）。
-- 历史评审（`README.md` / `REVIEW.md` / `OPENCODE_REVIEW.md` / `OPENCODE_UX_REVIEW.md`）已列的问题只在下文确认「修复是否生效」时提及，不重复计入新摩擦点。
+- 历史评审（`README.md` / `OPENCODE_UX_REVIEW.md`）已列的问题只在下文确认「修复是否生效」时提及，不重复计入新摩擦点。
 
 ---
 

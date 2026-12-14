@@ -306,8 +306,6 @@ runner.
   freelists.
 - `doctor` only diagnoses; it never creates a database.
 
-See [SECURITY.md](SECURITY.md) for the reporting process and scope.
-
 ## Development
 
 ```bash
@@ -322,9 +320,8 @@ Layout:
 src/lib.rs      schema, Store, messages/tasks, validation, errors
 src/main.rs     clap CLI, JSON/human output, runners
 tests/bus.rs    67 integration/concurrency tests
-DESIGN.md       pre-implementation design review
-REVIEW.md       three-review conclusions and decisions
-audit/          dogfooding and timeout design audits
+DESIGN.md       historical pre-implementation design
+audit/          historical dogfooding and timeout reviews
 ```
 
 ## License

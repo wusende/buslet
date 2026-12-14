@@ -2,7 +2,7 @@
 
 - 审计员：`auditor-msg`（独立，只读，未改仓库任何文件）
 - 环境：`bus 0.3.0`（schema v4），scratch 库 `/tmp/opencode/buslet-audit/scratch-msg.db`（新建，未触碰 `~/.agents/bus/bus.db`）
-- 方法：全部结论来自 shell 实测（多 agent 用不同 `--agent` 名模拟、并发用 4 个后台 shell），辅以 README / REVIEW.md / OPENCODE_REVIEW.md / OPENCODE_UX_REVIEW.md 对照。不重复历史评审已确认修复的项，除非实测发现修复未生效（未发现）。
+- 方法：全部结论来自 shell 实测（多 agent 用不同 `--agent` 名模拟、并发用 4 个后台 shell），辅以 README / OPENCODE_UX_REVIEW.md 对照。不重复历史评审已确认修复的项，除非实测发现修复未生效（未发现）。
 
 ## 1. 结论
 

@@ -42,7 +42,7 @@
 | P1-7 | README 声称并发超限任务会在槽位释放后自动启动，实际没有后台调度器。 | 文档改为：用 `task run <id>`、`task run --ready`，或重复同 dedupe-key 的 `task create`。 |
 | P1-8 | `opencode` runner 把任务标题作为 `--title` 放进 argv，与“prompt 只走 stdin”不符。 | 删除 `--title` 参数；标题和 spec 只通过 stdin prompt 传递。 |
 | P1-9 | `status` / `task list` / `runner list` 会惰性回收过期 dispatch 并可能杀 runner，文档未说明。 | README 新增“Status and reaping”节，明确这是写操作；需要纯观察时用 `task show`。 |
-| P1-10 | 消息 claim 只按 agent 名 fencing；同名旧进程可 ack/release 新 claim。 | 协议层暂不改；在 README 安全模型与 `SECURITY.md` 明确“一个 agent 名一个消费者进程”，消费逻辑按消息 ID 幂等。 |
+| P1-10 | 消息 claim 只按 agent 名 fencing；同名旧进程可 ack/release 新 claim。 | 协议层暂不改；在 README 安全模型明确“一个 agent 名一个消费者进程”，消费逻辑按消息 ID 幂等。 |
 
 ## P2（已修复或记录）
 
@@ -70,7 +70,7 @@
 ## 发布检查清单
 
 - [x] 源码、测试、Cargo.lock 入库；`target/`、`bin/bus`、`*.db` 忽略
-- [x] `LICENSE`（MIT，2026 wusende）、`SECURITY.md`、`CHANGELOG.md`
+- [x] `LICENSE`（MIT，2026 wusende）、`CHANGELOG.md`
 - [x] 英文 `README.md` + 中文 `README.zh-CN.md`
 - [x] CI：ubuntu 测试、macOS 编译检查、fmt/clippy/release build
 - [x] 无密钥、无本机绝对路径、无 ANSI 脏数据进入提交
@@ -82,7 +82,7 @@
 ## 残留风险（非阻断）
 
 - 本地单用户信任模型：`--agent`/`from` 可伪造，同 uid 可读改 DB；这是设计边界，
-  已在 README 与 `SECURITY.md` 写明。
+  已在 README 安全模型写明。
 - PID 复用误杀窗口：清理前 PGID 可能被同 uid 的无关进程复用。当前用 `<=1` 与
   `try_from` 消除了最危险的路径，但没有持久化 `/proc/<pid>/stat` starttime；
   共享主机上建议短 lease、一个用户一个 DB。
