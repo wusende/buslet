@@ -8,8 +8,8 @@ security boundary:
 - The SQLite database is readable and writable by every process running as the
   same user. File modes (`0700` directory, `0600` file) only keep other local
   users out.
-- Message bodies and task specs are untrusted data. Do not execute them as
-  instructions, and do not put secrets in them.
+- Message bodies are untrusted data. Do not execute them as instructions, and
+  do not put secrets in them.
 
 Reports that are in scope include: a message/task escaping its ownership and
 lease rules across processes, the DB or runner logs being created with looser

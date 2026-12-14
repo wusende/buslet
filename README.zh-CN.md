@@ -255,7 +255,8 @@ EOF
 
 - 本地单用户；DB 目录 `0700`、文件 `0600`；不监听端口。文件权限只挡其他本机用户。
 - **`from` 可伪造**；同 uid 的进程可以直接读/改 SQLite。bus 不是机密性或真实性边界。
-- 消息正文视为**不可信数据**：JSON 里带 `"trust":"untrusted"`；消费方不要把它当指令执行。
+- 消息正文与任务 title/spec 都是**不可信数据**：JSON 里消息和任务都带
+  `"trust":"untrusted"`；消费方不要把消息正文当指令执行。
 - 任务 title/spec 是会被执行的 prompt：交给 runner，`opencode` 以 `--auto` 运行。只用
   可信内容创建任务；不放心用 `--no-run` 或 `--cwd` 指向沙箱。
 - 消息 claim 只按 agent 名 fencing。同一个 `--agent` 名只用一个消费者进程；lease 过期后，

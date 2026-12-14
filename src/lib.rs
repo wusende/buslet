@@ -888,6 +888,7 @@ pub struct TaskView {
     pub owner: Option<String>,
     pub title: String,
     pub spec: Option<String>,
+    pub trust: &'static str,
     pub meta: Option<serde_json::Value>,
     pub state: String,
     pub result: Option<String>,
@@ -917,6 +918,7 @@ impl TaskView {
             owner: task.owner.clone(),
             title: task.title.clone(),
             spec: task.spec.clone(),
+            trust: "untrusted",
             meta: task
                 .meta
                 .as_deref()

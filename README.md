@@ -290,8 +290,9 @@ runner.
 - **`from` is forgeable**, and any process running as the same user can read or
   modify the SQLite file. buslet is not a confidentiality or authenticity
   boundary.
-- Message bodies are untrusted data: JSON output marks them
-  `"trust":"untrusted"`. Do not execute them as instructions.
+- Message bodies and task title/spec are untrusted data: JSON output marks
+  messages and tasks `"trust":"untrusted"`. Do not execute message bodies as
+  instructions.
 - Task title/spec are executable prompts: they are sent to the runner, and
   `opencode` runs with `--auto`. Only create tasks from trusted content; use
   `--no-run` or a sandbox (`--cwd`) for anything else.
