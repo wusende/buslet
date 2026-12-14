@@ -3212,13 +3212,14 @@ fn run_task_with_runner(
         }
     };
     let child_pid = child.id();
+    let mut prompt_error = None;
     if let Some(mut stdin) = child.stdin.take()
         && let Err(error) = stdin.write_all(prompt.as_bytes())
     {
-        let _ = kill_runner(child_pid, 2);
-        let reason = format!("runner={runner} prompt write failed: {error}");
-        let _ = store.task_fail(&task.id, agent, dispatch_id, Some(&reason));
-        return Err(BusError::Invalid(reason));
+        // The runner may exit before reading stdin (e.g. /bin/true). Its exit
+        // status is authoritative; do not turn a short-lived successful runner
+        // into a failed task just because the pipe closed early.
+        prompt_error = Some(error.to_string());
     }
     if let Err(error) = store.set_dispatch_runner(
         dispatch_id,
@@ -3385,6 +3386,10 @@ fn run_task_with_runner(
     } else {
         format!("runner={runner} {exit} log={}", log_path.display())
     };
+    let prompt_note = prompt_error
+        .map(|error| format!(" prompt-error={error}"))
+        .unwrap_or_default();
+    let prefix = format!("{prefix}{prompt_note}");
     let result = if tail.is_empty() {
         prefix
     } else {
