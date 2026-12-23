@@ -15,6 +15,16 @@ Platforms: Linux x86_64 (glibc 2.35+), Linux arm64 (glibc 2.39+), macOS x86_64
 and macOS arm64. Windows and musl are not supported; the npm launcher tells the
 user to `cargo install buslet` instead.
 
+## install.sh
+
+The one-line installer at the repository root downloads the release tarball and
+its `.sha256` for the host platform, verifies the checksum and runs the binary
+before replacing an existing install; it then runs `bus init` and
+`bus skill install`. It is fetched from `main`
+(`https://raw.githubusercontent.com/wusende/buslet/main/install.sh`), so land
+installer changes on `main` before pointing users at them. `BUSLET_RELEASE_BASE`
+selects a mirror for it as well.
+
 ## One-time setup (account holder only)
 
 ### crates.io
@@ -56,7 +66,7 @@ publish token — no long-lived `CARGO_REGISTRY_TOKEN` is stored in GitHub.
 
    The package is scoped because the registry rejects unscoped `buslet` as too
    similar to the existing `buble` package. If `github.com` is unreachable, add
-   a mirror prefix: `BUSLET_RELEASE_BASE=https://ghfast.top bash scripts/npm-pack.sh`.
+   a mirror prefix: `BUSLET_RELEASE_BASE=https://gh-proxy.com bash scripts/npm-pack.sh`.
 
    A brand-new npm account may put the package into a `0.0.0-stage` review
    state; approve it on npmjs.com (Staged Packages) before continuing.

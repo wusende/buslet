@@ -300,6 +300,11 @@ pub enum BusError {
     TaskState(String),
     #[error("task has no active dispatch: {0}")]
     NoActiveDispatch(String),
+    #[error(
+        "task was never started (no dispatch): {0}; start it with `bus task run <id> --trusted`, \
+         or omit --require-started to wait for another worker"
+    )]
+    NotStarted(String),
     #[error("log not found for task: {0}")]
     NoLog(String),
     #[error("timed out waiting for {0}")]
@@ -338,6 +343,7 @@ impl BusError {
             BusError::StaleDispatch(_) => "STALE_DISPATCH",
             BusError::TaskState(_) => "TASK_STATE",
             BusError::NoActiveDispatch(_) => "NO_ACTIVE_DISPATCH",
+            BusError::NotStarted(_) => "NOT_STARTED",
             BusError::NoLog(_) => "NO_LOG",
             BusError::Timeout(_) => "TIMEOUT",
             BusError::NotEmpty => "NOT_EMPTY",
@@ -1059,7 +1065,10 @@ pub struct TaskCreateConfig {
 #[derive(Debug, Clone, Default)]
 pub struct TaskListFilter {
     pub agent: Option<String>,
-    pub state: Option<String>,
+    /// Allowed task states; empty matches any state.
+    pub states: Vec<String>,
+    /// Only tasks created at or after this time (epoch milliseconds).
+    pub created_after: Option<i64>,
     pub limit: u32,
     pub offset: u32,
 }
@@ -2780,10 +2789,13 @@ impl Store {
         if filter.offset > 1_000_000 {
             return Err(BusError::Invalid("offset must be <= 1000000".into()));
         }
-        let state = match &filter.state {
-            Some(state) => Some(validate_task_state(state)?),
-            None => None,
-        };
+        let mut states: Vec<String> = Vec::new();
+        for state in &filter.states {
+            let state = validate_task_state(state)?;
+            if !states.contains(&state) {
+                states.push(state);
+            }
+        }
         let mut where_sql = String::from(" WHERE 1=1");
         let mut values: Vec<Value> = Vec::new();
         if let Some(agent) = &filter.agent {
@@ -2796,9 +2808,15 @@ impl Store {
             values.push(Value::Text(agent.clone()));
             values.push(Value::Text(agent));
         }
-        if let Some(state) = state {
-            where_sql.push_str(" AND t.state=?");
-            values.push(Value::Text(state));
+        if !states.is_empty() {
+            where_sql.push_str(" AND t.state IN (");
+            where_sql.push_str(&vec!["?"; states.len()].join(","));
+            where_sql.push(')');
+            values.extend(states.into_iter().map(Value::Text));
+        }
+        if let Some(created_after) = filter.created_after {
+            where_sql.push_str(" AND t.created_at>=?");
+            values.push(Value::Integer(created_after));
         }
 
         let conn = self.open_existing()?;

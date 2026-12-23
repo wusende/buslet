@@ -26,12 +26,38 @@ buslet 给每个 agent 一个持久 inbox 和共享任务队列，全部存在 `
 ## 安装
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/wusende/buslet/main/install.sh | bash
+```
+
+安装到 `~/.local/bin/bus`（预编译的 Linux/macOS `x86_64`/`aarch64`，校验 sha256），并自动执行
+`bus init` 和 `bus skill install`。可用 `--prefix DIR`、`--version vX.Y.Z`、`--no-skill` 定制；
+在源码目录里直接运行 `./install.sh` 会本地构建。
+
+其他方式：
+
+```bash
 cargo install buslet
 # 或: npm install -g @wusende/buslet
 # 或源码目录里: cargo install --path .
 
 bus init
 ```
+
+卸载（移除二进制和 agent skill；不加 `--purge` 时保留数据库和日志）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/wusende/buslet/main/install.sh | bash -s -- --uninstall
+```
+
+GitHub 连不上时可以用 GitHub 镜像站。`curl` 遵循标准的 `HTTPS_PROXY` 设置；也可以直接走
+`gh-proxy.com`：
+
+```bash
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/wusende/buslet/main/install.sh \
+  | BUSLET_RELEASE_BASE=https://gh-proxy.com bash
+```
+
+镜像站必须同时能取 raw 文件和 release 下载；校验和仍然会验证。
 
 默认数据库 `~/.agents/bus/bus.db`（`--db <path>` 可覆盖）。Linux 是主测试平台；
 macOS 可编译运行；Windows 不支持。发布说明：[docs/publishing.md](docs/publishing.md)。
@@ -62,7 +88,7 @@ bus task create --agent coord --owner omp --title "检查 claim 路径" \
 EOF
 
 bus task log <task_id> --follow   # 实时看输出，任务结束自动退出
-bus task await <task_id> --timeout 300 --json
+bus task await <task_id> --timeout 300 --require-started --json
 bus task result <task_id> --json
 ```
 
@@ -72,6 +98,12 @@ bus task result <task_id> --json
 - `--timeout N` 是软 deadline（只标 `overdue`）；`--hard-timeout H` 才会终止
   runner（SIGTERM，2 秒后 SIGKILL）；`--timeout-grace G` 延后 SIGTERM，需配合
   `--hard-timeout`。
+- `task await` 只在 `--timeout` 窗口内等待（只是窗口，不杀 runner）。加
+  `--require-started` 后，任务只入队、从未启动时立即报 `NOT_STARTED`；由其他
+  worker 领取队列任务（`task claim`、`--runner none`）时不要加。
+- `task list` 默认列出全部状态、最新在前。用 `--active`（ready + dispatched）、
+  `--since 2h`（最近 `30s`/`5m`/`2h`/`3d` 或纯数字秒内创建）、可重复的 `--state`
+  或 `--agent` 缩小范围；过滤条件可以叠加。
 - 长任务心跳：`bus task heartbeat <task_id> --agent omp --dispatch <dispatch_id> --lease 3600`。
 
 ## 关键规则

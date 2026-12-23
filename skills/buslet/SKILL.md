@@ -78,10 +78,12 @@ bus task create --agent coord --owner reviewer --title "稍后"
 bus task run <task_id> --trusted --agent reviewer
 bus task run --ready --trusted --agent reviewer --limit 5
 
-# 查看/等待/取答案
-bus task list --compact --json
+# 查看/等待/取答案（await 窗口 ≥ hard-timeout(+grace)；--require-started 见下）
+bus task list --active --compact --json        # 只看在途（ready + dispatched）
+bus task list --since 2h --compact --json      # 只看最近 2 小时创建的
+bus task list --compact --json                 # 全部状态，最新 20 条
 bus task show <task_id> --json
-bus task await <task_id> [<task_id>...] --timeout 300 --json
+bus task await <task_id> [<task_id>...] --timeout 1950 --require-started --json
 bus task result <task_id> --json
 bus task log <task_id> --tail 100
 bus task log <task_id> --follow   # 实时跟随追加输出，终态自动退出（不支持 --json）
@@ -100,12 +102,14 @@ bus runner kill --all --dry-run
 - `--hard-timeout H`：**唯一自动终止入口**。到 H 秒 SIGTERM；2 秒后仍存活 SIGKILL；任务 `failed`。
 - `--timeout-grace G`：只能配合 `--hard-timeout`，在 H 后先等 G 秒再 SIGTERM；总硬上限约 `H+G+2s`。
 - `--timeout 0` / `--hard-timeout 0` 分别关闭软/硬；只给 `--timeout-grace` 是用法错误。
-- `task await --timeout` 只是等待窗口，**不杀 runner**；超时返回任务快照（`runner_alive`/`overdue`/`deadline_at`），`retryable=false`。不要因为 await 超时就去重建任务。
+- `task await --timeout` 只是等待窗口，**不杀 runner**；超时返回任务快照（`runner_alive`/`overdue`/`deadline_at`），`retryable=false`。不要因为 await 超时就去重建任务。窗口要不小于 `--hard-timeout`（加 `--timeout-grace`），否则任务还在跑就先报超时。
+- `task await --require-started`：等待的任务若从未启动（只入队、没有 dispatch）立即报 `NOT_STARTED`（exit 1），不白等一个窗口——漏写 `--run` 时靠它马上发现。任务交给外部 worker 领取（`task claim` / `--runner none`）时不要加。
 - 无人值守必须显式设 `--hard-timeout` 作为安全网；有人盯时可以只设软 `--timeout`。
 
 ### runner 结果与安全
 
 - `task create` 默认只入队，加 `--run --trusted` 才启动 runner；`run.log` 在 `<db目录>/logs/<task_id>.log`，`task result` 会返回 stdout 尾部。
+- `task list` 默认列出全部状态、最新在前，所以会看到历史任务。只看在途用 `--active`；只看最近一段用 `--since 2h`（`30s`/`5m`/`2h`/`3d`，纯数字为秒）；`--state` 可重复传多个值，`--agent` 按 agent 过滤；这些条件可以叠加（`--active` 与 `--state` 互斥）。
 - runner prompt 通过 stdin 传入，包含 task/dispatch id；子进程 argv 不含正文。
 - `task cancel` / `task release` / CLI `task fail` 会终止 runner 进程组；worker 自己调用时跳过自杀。
 - `runner kill` 支持 live runner 和孤儿（持久化 PGID）；先 `--dry-run`。
@@ -113,10 +117,10 @@ bus runner kill --all --dry-run
 
 ## JSON / 退出码
 
-所有命令加 `--json` 输出稳定 JSON；`task list` 有 `total/offset/has_more/next_offset`；`task await` 超时是 `ok:false,error.code=TIMEOUT,retryable:false,timed_out:true`。
+所有命令加 `--json` 输出稳定 JSON；`task list` 有 `total/offset/has_more/next_offset`；`task await` 超时是 `ok:false,error.code=TIMEOUT,retryable:false,timed_out:true`，`--require-started` 遇到未启动任务是 `error.code=NOT_STARTED`（exit 1）。
 
 退出码：`0` 成功 / `1` 运行时错误 / `2` 用法错误 / `3` DB 忙（可重试）/ `4` 等待超时。
-常见错误：`NOT_CLAIMED`、`ALREADY_ACKED`、`CLAIMED_BY_OTHER`、`LEASE_EXPIRED`、`STALE_DISPATCH`、`NO_ACTIVE_DISPATCH`、`CONCURRENCY_LIMIT`。
+常见错误：`NOT_CLAIMED`、`ALREADY_ACKED`、`CLAIMED_BY_OTHER`、`LEASE_EXPIRED`、`STALE_DISPATCH`、`NO_ACTIVE_DISPATCH`、`NOT_STARTED`、`CONCURRENCY_LIMIT`。
 
 ## 安全边界
 

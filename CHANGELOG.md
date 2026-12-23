@@ -1,5 +1,30 @@
 # Changelog
 
+## v0.6.2 — 2026-12-23
+
+- `task list --compact --json` now also drops the latest dispatch's `result`
+  and `note` (a copy of the task result and failure reason). Compact listings
+  kept the full payload through `dispatch.result`, so a page of finished tasks
+  was still hundreds of kilobytes.
+- Added `bus task await --require-started`: fails immediately with
+  `NOT_STARTED` (exit 1) when an awaited task has never been dispatched,
+  instead of waiting out the timeout window. Use it after `task create --run`;
+  leave it off when queued tasks are picked up by another worker (`task
+  claim`, `--runner none`). The default behaviour is unchanged.
+- `bus task list --active` lists only in-flight tasks (`ready` or
+  `dispatched`), so finished tasks from earlier runs stay out of the way.
+  `--state` can now be repeated to match several states.
+- Added `bus task list --since <window>` (`30s`, `5m`, `2h`, `3d`; a bare
+  number is seconds) to list only tasks created inside the window. It
+  combines with `--active`, `--state` and `--agent`.
+- Added `install.sh` (modelled on cnav's): one-line install of the prebuilt
+  `bus` from GitHub Releases into `~/.local/bin`, sha256-verified and
+  smoke-tested before it replaces an existing install, then `bus init` and
+  `bus skill install`. Supports `--prefix`, `--version`, `--no-skill`,
+  `--uninstall [--purge]` and the `BUSLET_RELEASE_BASE` mirror prefix. The
+  documented mirror example is now `https://gh-proxy.com` (`ghfast.top` no
+  longer resolves).
+
 ## v0.6.1 — 2026-12-15
 
 - Added `bus skill`, `bus skill install` and `bus skill uninstall`: the

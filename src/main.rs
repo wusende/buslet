@@ -543,9 +543,17 @@ struct TaskListArgs {
     #[arg(long = "agent")]
     agent: Option<String>,
 
-    /// Filter by task state
+    /// Filter by task state (repeat to match several states)
     #[arg(long)]
-    state: Option<String>,
+    state: Vec<String>,
+
+    /// Only in-flight tasks (ready or dispatched)
+    #[arg(long, conflicts_with = "state")]
+    active: bool,
+
+    /// Only tasks created in the last N, e.g. 30s, 5m, 2h, 3d (a bare number is seconds)
+    #[arg(long)]
+    since: Option<String>,
 
     /// Max rows (1..=1000)
     #[arg(long, default_value_t = 20)]
@@ -786,6 +794,11 @@ struct TaskAwaitArgs {
     /// Poll interval in milliseconds (100..=60000)
     #[arg(long = "interval-ms", default_value_t = 500)]
     interval_ms: u64,
+
+    /// Fail immediately (NOT_STARTED) when an awaited task was never dispatched,
+    /// instead of waiting for the timeout
+    #[arg(long)]
+    require_started: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1814,9 +1827,19 @@ fn run(cli: Cli, wants_json: bool) -> Result<(), BusError> {
                 }
             }
             TaskCommands::List(args) => {
+                let created_after = match &args.since {
+                    Some(since) => Some(buslet::now_ms() - parse_since(since)? as i64 * 1000),
+                    None => None,
+                };
+                let states = if args.active {
+                    vec!["ready".to_string(), "dispatched".to_string()]
+                } else {
+                    args.state
+                };
                 let page = store.task_list_page(&TaskListFilter {
                     agent: args.agent,
-                    state: args.state,
+                    states,
+                    created_after,
                     limit: args.limit,
                     offset: args.offset,
                 })?;
@@ -1833,6 +1856,15 @@ fn run(cli: Cli, wants_json: bool) -> Result<(), BusError> {
                             obj.remove("result");
                             obj.remove("last_error");
                             obj.remove("meta");
+                            // The latest dispatch keeps its own copy of the
+                            // result/note; leaving those in keeps the payload.
+                            if let Some(dispatch) = obj
+                                .get_mut("dispatch")
+                                .and_then(serde_json::Value::as_object_mut)
+                            {
+                                dispatch.remove("result");
+                                dispatch.remove("note");
+                            }
                         }
                     }
                 }
@@ -2179,7 +2211,8 @@ fn run(cli: Cli, wants_json: bool) -> Result<(), BusError> {
                 } else if args.ready {
                     let page = store.task_list_page(&TaskListFilter {
                         agent: args.agent,
-                        state: Some("ready".into()),
+                        states: vec!["ready".into()],
+                        created_after: None,
                         limit: args.limit,
                         offset: 0,
                     })?;
@@ -2232,8 +2265,13 @@ fn run(cli: Cli, wants_json: bool) -> Result<(), BusError> {
                 }
             }
             TaskCommands::Await(args) => {
-                let (out, timed_out) =
-                    await_tasks(&store, &args.ids, args.timeout, args.interval_ms)?;
+                let (out, timed_out) = await_tasks(
+                    &store,
+                    &args.ids,
+                    args.timeout,
+                    args.interval_ms,
+                    args.require_started,
+                )?;
                 if json_mode {
                     if timed_out {
                         print_json(&json!({
@@ -2745,6 +2783,37 @@ fn env_limit(name: &str, default: u32) -> u32 {
         .ok()
         .and_then(|value| value.parse::<u32>().ok())
         .unwrap_or(default)
+}
+
+/// Parse a `--since` window: `30s`, `5m`, `2h`, `3d`, or a bare number of seconds.
+fn parse_since(value: &str) -> Result<u64, BusError> {
+    const MAX: u64 = 86_400 * 3_650;
+    let invalid = || {
+        BusError::Invalid(
+            "--since must be a duration such as 30s, 5m, 2h or 3d (a bare number is seconds, \
+             at most 3650d)"
+                .into(),
+        )
+    };
+    let value = value.trim();
+    let split = value
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(value.len());
+    let (number, unit) = value.split_at(split);
+    let multiplier = match unit {
+        "" | "s" => 1,
+        "m" => 60,
+        "h" => 3_600,
+        "d" => 86_400,
+        _ => return Err(invalid()),
+    };
+    number
+        .parse::<u64>()
+        .ok()
+        .filter(|seconds| *seconds > 0)
+        .and_then(|seconds| seconds.checked_mul(multiplier))
+        .filter(|seconds| *seconds <= MAX)
+        .ok_or_else(invalid)
 }
 
 type TimeoutConfig = (Option<u64>, Option<u64>, Option<u64>);
@@ -3262,6 +3331,7 @@ fn await_tasks(
     ids: &[String],
     timeout_secs: u64,
     interval_ms: u64,
+    require_started: bool,
 ) -> Result<(serde_json::Value, bool), BusError> {
     if timeout_secs > 86_400 {
         return Err(BusError::Invalid(
@@ -3276,6 +3346,7 @@ fn await_tasks(
         let processes = scan_runner_processes(store);
         let mut values = Vec::new();
         let mut all_terminal = true;
+        let mut not_started = Vec::new();
         for id in ids {
             let show = store.task_show(id)?;
             let terminal = matches!(
@@ -3283,6 +3354,13 @@ fn await_tasks(
                 "completed" | "failed" | "canceled" | "blocked"
             );
             all_terminal &= terminal;
+            // A task without any dispatch has never been started, so nothing
+            // will finish it until someone runs it. Waiting is only pointless
+            // when the caller asked for a runner (--require-started); queued
+            // tasks may legitimately be picked up by another worker.
+            if require_started && !terminal && show.task.dispatch.is_none() {
+                not_started.push(id.as_str());
+            }
             values.push(enrich_task_json(&show.task, &processes));
         }
         if all_terminal {
@@ -3290,6 +3368,9 @@ fn await_tasks(
                 json!({"ok": true, "timed_out": false, "tasks": values}),
                 false,
             ));
+        }
+        if !not_started.is_empty() {
+            return Err(BusError::NotStarted(not_started.join(", ")));
         }
         if timeout_secs == 0 || std::time::Instant::now() >= deadline {
             return Ok((
@@ -3829,7 +3910,8 @@ struct RunnerRow {
 fn runner_snapshot(store: &Store) -> Result<Vec<RunnerRow>, BusError> {
     let tasks = store.task_list(&TaskListFilter {
         agent: None,
-        state: Some("dispatched".into()),
+        states: vec!["dispatched".into()],
+        created_after: None,
         limit: 1000,
         offset: 0,
     })?;

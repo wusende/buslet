@@ -12,7 +12,7 @@
 #
 # On networks where github.com is unreachable, point BUSLET_RELEASE_BASE at a
 # release mirror that takes a full GitHub URL as its path (for example
-# https://ghfast.top); it is prepended to the canonical release URL.
+# https://gh-proxy.com); it is prepended to the canonical release URL.
 #
 # Cargo.toml is the only place the version is written: staging stamps it into the
 # built manifest and writes it back into the tracked one, and --check-version

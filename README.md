@@ -28,12 +28,41 @@ runners for `opencode`, `claude` and `codex` are built in.
 ## Install
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/wusende/buslet/main/install.sh | bash
+```
+
+Installs to `~/.local/bin/bus` (prebuilt Linux/macOS `x86_64`/`aarch64`, checksum
+verified) and runs `bus init` plus `bus skill install`. Use `--prefix DIR`,
+`--version vX.Y.Z` or `--no-skill` to customize; `./install.sh` inside a checkout
+builds locally.
+
+Other ways:
+
+```bash
 cargo install buslet
 # or: npm install -g @wusende/buslet
 # or from a checkout: cargo install --path .
 
 bus init
 ```
+
+Uninstall (removes the binary and the agent skill; the database and logs are
+kept unless you add `--purge`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/wusende/buslet/main/install.sh | bash -s -- --uninstall
+```
+
+If GitHub is unreachable, use a GitHub mirror. `curl` honors standard `HTTPS_PROXY`
+settings; or use `gh-proxy.com` directly:
+
+```bash
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/wusende/buslet/main/install.sh \
+  | BUSLET_RELEASE_BASE=https://gh-proxy.com bash
+```
+
+The mirror must serve both raw files and release downloads; checksum verification
+still runs.
 
 Default DB: `~/.agents/bus/bus.db` (`--db <path>` to override). Linux is the
 primary tested platform; macOS compiles and runs; Windows is not supported.
@@ -66,7 +95,7 @@ Check the claim transaction in src/lib.rs and report findings.
 EOF
 
 bus task log <task_id> --follow   # live output; exits when the task finishes
-bus task await <task_id> --timeout 300 --json
+bus task await <task_id> --timeout 300 --require-started --json
 bus task result <task_id> --json
 ```
 
@@ -76,6 +105,13 @@ bus task result <task_id> --json
 - `--timeout N` is a soft deadline (`overdue` only); `--hard-timeout H` kills
   the runner (SIGTERM, then SIGKILL after 2 s); `--timeout-grace G` delays
   SIGTERM and requires `--hard-timeout`.
+- `task await` waits inside `--timeout` (a window only; it never kills the
+  runner). `--require-started` fails immediately with `NOT_STARTED` when a
+  task was queued but never started; leave it off if other workers claim
+  queued tasks (`task claim`, `--runner none`).
+- `task list` shows every state, newest first. Narrow it with `--active`
+  (ready or dispatched), `--since 2h` (created in the last `30s`, `5m`, `2h`,
+  `3d` or N seconds), a repeatable `--state`, or `--agent`; filters combine.
 - Long tasks: `bus task heartbeat <task_id> --agent omp --dispatch <dispatch_id> --lease 3600`.
 
 ## Key rules

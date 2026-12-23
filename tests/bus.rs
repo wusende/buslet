@@ -3415,6 +3415,362 @@ fn task_await_accepts_timeout_above_600() {
 }
 
 #[test]
+fn task_list_compact_omits_dispatch_result_and_note() {
+    let (_dir, path, _store) = setup();
+    let mut ids = Vec::new();
+    for title in ["done", "failed"] {
+        let output = bin(&path)
+            .args([
+                "task",
+                "create",
+                "--agent",
+                "coord",
+                "--title",
+                title,
+                "--body",
+                "spec-body",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        ids.push(
+            json_stdout(&output)["task"]["id"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+    }
+    let claimed = bin(&path)
+        .args([
+            "task", "claim", "--agent", "coord", "--limit", "2", "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(claimed.status.success());
+    assert_eq!(json_stdout(&claimed)["count"], 2);
+
+    let output = bin(&path)
+        .args([
+            "task",
+            "done",
+            &ids[0],
+            "--agent",
+            "coord",
+            "--body",
+            "result-body",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let output = bin(&path)
+        .args([
+            "task",
+            "fail",
+            &ids[1],
+            "--agent",
+            "coord",
+            "--reason",
+            "dispatch-note",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+
+    let by_title = |value: &Value, title: &str| {
+        value["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|task| task["title"] == title)
+            .unwrap()
+            .clone()
+    };
+
+    // The full listing keeps the per-dispatch copies.
+    let full = json_stdout(
+        &bin(&path)
+            .args(["task", "list", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(by_title(&full, "done")["spec"], "spec-body");
+    assert_eq!(by_title(&full, "done")["dispatch"]["result"], "result-body");
+    assert_eq!(
+        by_title(&full, "failed")["dispatch"]["note"],
+        "dispatch-note"
+    );
+
+    // --compact drops them along with the task-level payload.
+    let compact = json_stdout(
+        &bin(&path)
+            .args(["task", "list", "--compact", "--json"])
+            .output()
+            .unwrap(),
+    );
+    let tasks = compact["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 2);
+    for task in tasks {
+        for key in ["spec", "result", "last_error", "meta"] {
+            assert!(task[key].is_null(), "{key} should be omitted");
+        }
+        assert!(task["dispatch"]["result"].is_null());
+        assert!(task["dispatch"]["note"].is_null());
+        assert!(task["dispatch"]["id"].as_str().is_some());
+    }
+}
+
+#[test]
+fn task_await_require_started_fails_fast_for_queued_task() {
+    let (_dir, path, _store) = setup();
+    let create = bin(&path)
+        .args([
+            "task", "create", "--agent", "coord", "--title", "queued", "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(create.status.success());
+    let task_id = json_stdout(&create)["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Without the flag a queued task is still awaited until the window closes:
+    // another worker may legitimately claim it later.
+    let waited = bin(&path)
+        .args(["task", "await", &task_id, "--timeout", "1", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(waited.status.code(), Some(4));
+    assert_eq!(json_stdout(&waited)["error"]["code"], "TIMEOUT");
+
+    let started = std::time::Instant::now();
+    let output = bin(&path)
+        .args([
+            "task",
+            "await",
+            &task_id,
+            "--timeout",
+            "60",
+            "--require-started",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "await did not fail fast: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let value = json_stdout(&output);
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["error"]["code"], "NOT_STARTED");
+    assert_eq!(value["error"]["retryable"], false);
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(&task_id)
+    );
+}
+
+#[test]
+fn task_await_require_started_accepts_started_and_terminal_tasks() {
+    let (_dir, path, _store) = setup();
+    let create = |title: &str| {
+        let output = bin(&path)
+            .args([
+                "task", "create", "--agent", "coord", "--title", title, "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        json_stdout(&output)["task"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let started_id = create("started");
+    let canceled_id = create("canceled while queued");
+
+    let run = bin(&path)
+        .env("BUS_OPENCODE_BIN", "/bin/true")
+        .args([
+            "task",
+            "run",
+            &started_id,
+            "--trusted",
+            "--agent",
+            "coord",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "task run failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let output = bin(&path)
+        .args(["task", "cancel", &canceled_id, "--agent", "coord", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+
+    let output = bin(&path)
+        .args([
+            "task",
+            "await",
+            &started_id,
+            &canceled_id,
+            "--timeout",
+            "30",
+            "--require-started",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let value = json_stdout(&output);
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["timed_out"], false);
+    let states: Vec<&str> = value["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|task| task["state"].as_str().unwrap())
+        .collect();
+    assert!(states.contains(&"completed"), "states={states:?}");
+    assert!(states.contains(&"canceled"), "states={states:?}");
+}
+
+#[test]
+fn task_list_filters_active_states_and_since() {
+    let (dir, path, _store) = setup();
+    let create = |title: &str| {
+        let output = bin(&path)
+            .args([
+                "task", "create", "--agent", "coord", "--title", title, "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        json_stdout(&output)["task"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    create("queued now");
+    let queued_old = create("queued old");
+    let canceled = create("canceled now");
+    bin(&path)
+        .args(["task", "cancel", &canceled, "--agent", "coord"])
+        .output()
+        .unwrap();
+    // Age one queued task by two hours.
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET created_at=created_at-7200000 WHERE id=?1",
+            params![queued_old],
+        )
+        .unwrap();
+    // A runner that stays alive keeps its task dispatched.
+    let stub = write_stub(&dir, "sleep.sh", "#!/bin/sh\nsleep 30\n");
+    let output = bin(&path)
+        .env("BUS_OPENCODE_BIN", &stub)
+        .args([
+            "task",
+            "create",
+            "--agent",
+            "coord",
+            "--title",
+            "running",
+            "--run",
+            "--trusted",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let running = json_stdout(&output)["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let titles = |extra: &[&str]| {
+        let mut cmd = bin(&path);
+        cmd.args(["task", "list", "--limit", "100", "--json"])
+            .args(extra);
+        let output = cmd.output().unwrap();
+        assert!(output.status.success());
+        let mut titles: Vec<String> = json_stdout(&output)["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|task| task["title"].as_str().unwrap().to_string())
+            .collect();
+        titles.sort();
+        titles
+    };
+
+    // --active hides finished tasks but keeps queued ones of any age.
+    assert_eq!(
+        titles(&["--active"]),
+        vec!["queued now", "queued old", "running"]
+    );
+    // --state may repeat.
+    assert_eq!(
+        titles(&["--state", "ready", "--state", "canceled"]),
+        vec!["canceled now", "queued now", "queued old"]
+    );
+    assert_eq!(titles(&["--state", "dispatched"]), vec!["running"]);
+    // --since keeps only tasks created inside the window.
+    assert_eq!(
+        titles(&["--since", "1h"]),
+        vec!["canceled now", "queued now", "running"]
+    );
+    assert_eq!(
+        titles(&["--since", "3h"]),
+        vec!["canceled now", "queued now", "queued old", "running"]
+    );
+    assert_eq!(titles(&["--since", "10800"]), titles(&["--since", "3h"]));
+    // Filters narrow together.
+    assert_eq!(
+        titles(&["--active", "--since", "1h"]),
+        vec!["queued now", "running"]
+    );
+    assert_eq!(
+        titles(&["--agent", "coord", "--active", "--since", "1h"]),
+        vec!["queued now", "running"]
+    );
+
+    // --active is a shorthand for two states, so it cannot follow --state.
+    let output = bin(&path)
+        .args(["task", "list", "--active", "--state", "ready", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(json_stdout(&output)["error"]["code"], "USAGE");
+    for since in ["", "h", "1.5h", "0", "1w", "9999999d"] {
+        let output = bin(&path)
+            .args(["task", "list", "--since", since, "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "since={since:?}");
+        assert_eq!(json_stdout(&output)["error"]["code"], "INVALID");
+    }
+
+    bin(&path)
+        .args(["task", "cancel", &running, "--agent", "coord", "--json"])
+        .output()
+        .unwrap();
+}
+
+#[test]
 fn task_log_follow_streams_output_until_terminal() {
     let (dir, path, _store) = setup();
     let stub = write_stub(
