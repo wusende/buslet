@@ -23,17 +23,17 @@ jobs:
       - name: test
         run: cargo test --locked --all-targets
 
-  portability:
-    name: check (macos-15)
+  test-macos:
+    name: test (macos-15)
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # Runner process discovery reads /proc and is Linux-only; everything
-      # else is expected to compile on Unix. Run the suite on Linux above.
-      - name: check
-        run: cargo check --locked --all-targets
+      # Runner process discovery reads /proc and is Linux-only; on macOS the
+      # tests exercise the persisted-pid fallback instead.
+      - name: test
+        run: cargo test --locked --all-targets
 
   lint:
     runs-on: ubuntu-latest
