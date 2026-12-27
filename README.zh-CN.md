@@ -20,6 +20,9 @@ buslet 给每个 agent 一个持久 inbox 和共享任务队列，全部存在 `
   `task result` / `task log --follow` 看结果和实时输出。默认只入队。
 - **进程监督**：软/硬超时、心跳、重试、按 agent/数据库并发限制、`task cancel`、
   `runner list` / `runner kill`。
+- **批次（execution）**：`execution create` 开一个批次，`task create` 和 `send` 带
+  `--execution <id>` 归入批次。`execution show` 给最新批次里每个 agent 一行：
+  状态、正在做的任务、最近一条输出以及距今多久。
 - **运维**：`status`、`log`、`who`、`watch`、`reap`、`export`/`import`、`backup`、
   `gc`、`doctor`；所有命令支持 `--json` 和稳定退出码。
 
@@ -59,8 +62,9 @@ curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/wusende/buslet
 
 镜像站必须同时能取 raw 文件和 release 下载；校验和仍然会验证。
 
-默认数据库 `~/.agents/bus/bus.db`（`--db <path>` 可覆盖）。Linux 是主测试平台；
-macOS 可编译运行；Windows 不支持。发布说明：[docs/publishing.md](docs/publishing.md)。
+默认数据库 `~/.agents/bus/bus.db`（`--db <path>` 可覆盖）。Linux 和 macOS 都在
+CI 里跑完整测试；Windows 不支持。runner 进程发现（孤儿 runner、`cwd`）依赖
+`/proc`，仅 Linux 可用。发布说明：[docs/publishing.md](docs/publishing.md)。
 
 ## 快速开始
 
@@ -106,6 +110,34 @@ bus task result <task_id> --json
   或 `--agent` 缩小范围；过滤条件可以叠加。
 - 长任务心跳：`bus task heartbeat <task_id> --agent omp --dispatch <dispatch_id> --lease 3600`。
 
+### 看整个批次
+
+```bash
+EXEC=$(bus execution create --json --agent coord --title "审计：未提交改动" \
+  | python3 -c 'import sys,json; print(json.load(sys.stdin)["execution"]["id"])')
+bus task create --agent coord --owner reviewer-1 --execution "$EXEC" \
+  --title "审查 src/lib.rs" --run --trusted
+
+bus execution show        # 最新一批；带 <id> 看指定批次
+bus execution list        # 最近的批次，每批一行
+```
+
+`execution show` 给每个 agent 打一行：状态、正在做的任务、runner 日志的最后一行
+或最近一条消息，以及距今多久。
+
+| 状态 | 含义 |
+|---|---|
+| `running` | 有任务在 dispatched 且 runner 存活 |
+| `overdue` | `running`，且已过软 `--timeout` |
+| `lost` | 是 dispatched，但 runner 已经没了（等 lease 过期或直接 cancel） |
+| `queued` | 有任务待领取，没有在跑的 |
+| `done` | 它的任务全部 completed |
+| `failed` | 有任务 failed / blocked / canceled，且没有在跑的 |
+| `idle` | 这批里只收到过消息，没有任务 |
+
+`reply` 以及带 `--task <id>` 的消息，会自动归入所属消息或任务的批次，不用再写
+`--execution`。`task list --execution <id>` 和 `log --execution <id>` 只看一个批次。
+
 ## 关键规则
 
 - **Pull-only**：无守护进程、无推送、无唤醒；轮询间隔就是延迟上限。
@@ -119,6 +151,9 @@ bus task result <task_id> --json
   回收过期 dispatch/lease 用 `bus reap`。
 - **watch 与 log 不同**：`bus watch` 跟随新消息（`--since 0` 含历史，`--once`
   退出）；`bus task log <id> --follow` 跟随 runner 输出。
+- **保留策略**：`bus gc` 删除 30 天前 ack/dead 的消息，以及已结束任务 30 天前
+  的 runner 日志（`--dry-run` 只统计）。终态任务默认保留，需要清理时加
+  `--tasks-older-than-days N`；任务删除后它的 `--dedupe-key` 可以再次使用。
 
 ## 安全
 

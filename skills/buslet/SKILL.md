@@ -115,12 +115,40 @@ bus runner kill --all --dry-run
 - `runner kill` 支持 live runner 和孤儿（持久化 PGID）；先 `--dry-run`。
 - 并发限制：默认每 agent 16、本 DB 32；`--max-running` / `--max-total` 调整；达到上限任务保持 `ready`，容量释放后重试 create 或 `task run`。
 
+## 批次（execution）：一次 fan-out 看一张表
+
+一次并行派发先开一个批次，之后每个 `task create` / `send` 带 `--execution`：
+
+```bash
+EXEC=$(bus execution create --json --agent coord --title "审计：xxx" \
+  | python3 -c 'import sys,json; print(json.load(sys.stdin)["execution"]["id"])')
+bus task create --agent coord --owner worker-1 --execution "$EXEC" --title "…" --run --trusted
+
+bus execution show                      # 最新一批；带 <id> 看指定批次
+bus execution list                      # 最近的批次，每批一行
+bus task list --execution "$EXEC" --json
+bus log --execution "$EXEC" --json
+```
+
+- 每轮等待之后用一条 `bus execution show` 检查整批，不要对每个任务 ID 各跑一次 `task show`。
+- 每个 agent 一行，状态取值：`running` / `overdue`（在跑且已过软 deadline）/ `lost`（任务是 dispatched 但 runner 已经没了）/ `queued` / `done` / `failed` / `idle`（这批里只收到过消息）。`lost` 按 `runner_alive=false` 处理。
+- 「LAST OUTPUT」是 runner 日志的最后一行，「UPDATED」是它的时间。日志长时间没有新输出，或出现反复重连之类的报错时，再看完整日志：`bus task log <id> --tail 100`。
+- `reply` 和带 `--task <id>` 的 `send` 会自动归入所属批次，不用再写 `--execution`。
+- `--execution` 必须是已存在的批次，写错得到 `NOT_FOUND`。
+
 ## JSON / 退出码
 
 所有命令加 `--json` 输出稳定 JSON；`task list` 有 `total/offset/has_more/next_offset`；`task await` 超时是 `ok:false,error.code=TIMEOUT,retryable:false,timed_out:true`，`--require-started` 遇到未启动任务是 `error.code=NOT_STARTED`（exit 1）。
 
 退出码：`0` 成功 / `1` 运行时错误 / `2` 用法错误 / `3` DB 忙（可重试）/ `4` 等待超时。
 常见错误：`NOT_CLAIMED`、`ALREADY_ACKED`、`CLAIMED_BY_OTHER`、`LEASE_EXPIRED`、`STALE_DISPATCH`、`NO_ACTIVE_DISPATCH`、`NOT_STARTED`、`CONCURRENCY_LIMIT`。
+
+## 维护
+
+数据只增不减，长期使用时定期执行 `bus gc`（先 `--dry-run` 看数量）。
+
+- 默认删除 30 天前 ack/dead 的消息，以及已结束任务 30 天前的 runner 日志；仍在队列或运行中的任务，日志不动。
+- 终态任务默认保留，要清理加 `--tasks-older-than-days N`。任务删掉后它的 `--dedupe-key` 可以再次使用，靠去重键保证「只做一次」的场景不要开。
 
 ## 安全边界
 

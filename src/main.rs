@@ -1,7 +1,8 @@
 use buslet::{
-    AckOutcome, BusError, ClaimQuery, DEFAULT_LEASE_SECS, LogFilter, Message, MessageView,
-    ReplyReq, SendReq, Store, TaskClaimQuery, TaskCreateConfig, TaskCreateReq, TaskDoneReq,
-    TaskListFilter, TaskReleaseReq, TaskView, format_opt_time, resolve_db_path, validate_meta,
+    AckOutcome, BusError, ClaimQuery, DEFAULT_LEASE_SECS, ExecutionAgent, ExecutionSummary,
+    GcOptions, LogFilter, Message, MessageView, ReplyReq, SendReq, Store, TaskClaimQuery,
+    TaskCreateConfig, TaskCreateReq, TaskDoneReq, TaskListFilter, TaskReleaseReq, TaskView,
+    format_opt_time, resolve_db_path, task_is_terminal, validate_meta,
 };
 use clap::{Args, CommandFactory, Parser, Subcommand, error::ErrorKind};
 use serde_json::json;
@@ -64,6 +65,8 @@ enum Commands {
     Task(TaskArgs),
     /// Inspect active runner processes
     Runner(RunnerArgs),
+    /// Create and inspect executions: batches of tasks and messages
+    Execution(ExecutionArgs),
     /// Manage broadcast groups
     Group(GroupArgs),
     /// Send a request and wait for a reply
@@ -76,7 +79,7 @@ enum Commands {
     Import(ImportArgs),
     /// Copy the SQLite database with VACUUM INTO
     Backup(BackupArgs),
-    /// Delete old acknowledged/dead messages
+    /// Delete old messages, finished tasks and runner logs
     Gc(GcArgs),
     /// Self-check
     Doctor,
@@ -177,6 +180,10 @@ struct SendArgs {
     /// Expire after N seconds
     #[arg(long = "expires-in")]
     expires_in: Option<u64>,
+
+    /// Batch (execution ULID) this message belongs to
+    #[arg(long)]
+    execution: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -278,6 +285,10 @@ struct LogArgs {
     #[arg(long = "task")]
     task: Option<String>,
 
+    /// Filter by batch (execution ULID)
+    #[arg(long)]
+    execution: Option<String>,
+
     /// Filter by sender
     #[arg(long)]
     from: Option<String>,
@@ -362,6 +373,50 @@ struct RunnerKillArgs {
     /// Seconds to wait for SIGTERM before SIGKILL
     #[arg(long, default_value_t = 2)]
     grace: u64,
+}
+
+#[derive(Debug, Args)]
+struct ExecutionArgs {
+    #[command(subcommand)]
+    command: ExecutionCommands,
+}
+
+#[derive(Debug, Subcommand)]
+enum ExecutionCommands {
+    /// Start a new batch of tasks and messages
+    Create(ExecutionCreateArgs),
+    /// Show one batch, the latest when no ID is given
+    Show(ExecutionShowArgs),
+    /// List recent batches
+    List(ExecutionListArgs),
+}
+
+#[derive(Debug, Args)]
+struct ExecutionCreateArgs {
+    /// Creating agent
+    #[arg(long = "agent")]
+    agent: Option<String>,
+
+    /// Title
+    #[arg(long)]
+    title: String,
+
+    /// Optional note
+    #[arg(long)]
+    note: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct ExecutionShowArgs {
+    /// Execution ULID (default: the latest)
+    id: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct ExecutionListArgs {
+    /// Max rows (1..=1000)
+    #[arg(long, default_value_t = 20)]
+    limit: u32,
 }
 
 #[derive(Debug, Subcommand)]
@@ -449,6 +504,10 @@ struct TaskCreateArgs {
     /// Idempotency key scoped to the creator
     #[arg(long = "dedupe-key")]
     dedupe_key: Option<String>,
+
+    /// Batch (execution ULID) this task belongs to
+    #[arg(long)]
+    execution: Option<String>,
 
     /// Start a runner immediately after creating the task
     #[arg(long = "run", conflicts_with = "no_run")]
@@ -554,6 +613,10 @@ struct TaskListArgs {
     /// Only tasks created in the last N, e.g. 30s, 5m, 2h, 3d (a bare number is seconds)
     #[arg(long)]
     since: Option<String>,
+
+    /// Only tasks of this batch (execution ULID)
+    #[arg(long)]
+    execution: Option<String>,
 
     /// Max rows (1..=1000)
     #[arg(long, default_value_t = 20)]
@@ -903,6 +966,10 @@ struct RequestArgs {
     #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
     priority: i64,
 
+    /// Batch (execution ULID) this request belongs to
+    #[arg(long)]
+    execution: Option<String>,
+
     /// Wait timeout in seconds (0..=600)
     #[arg(long, default_value_t = 300)]
     timeout: u64,
@@ -954,6 +1021,15 @@ struct GcArgs {
     /// Also delete pending messages older than N days (0 disables)
     #[arg(long = "pending-older-than-days", default_value_t = 0)]
     pending_older_than_days: u64,
+
+    /// Also delete finished tasks and their dispatches, last updated more than
+    /// N days ago (0 disables); a deleted task frees its --dedupe-key
+    #[arg(long = "tasks-older-than-days", default_value_t = 0)]
+    tasks_older_than_days: u64,
+
+    /// Delete runner logs of finished tasks older than N days (0 disables)
+    #[arg(long = "logs-older-than-days", default_value_t = 30)]
+    logs_older_than_days: u64,
 
     /// Count only, do not delete
     #[arg(long)]
@@ -1068,6 +1144,7 @@ fn run(cli: Cli, wants_json: bool) -> Result<(), BusError> {
                 meta,
                 dedupe_key: args.dedupe_key,
                 expires_in: args.expires_in,
+                execution_id: args.execution,
             })?;
             if json_mode {
                 let count = batch.messages.len();
@@ -1296,11 +1373,12 @@ fn run(cli: Cli, wants_json: bool) -> Result<(), BusError> {
                 ));
             }
             if args.agent.is_none() && !args.all {
-                if args.thread.is_some() {
+                if args.thread.is_some() || args.execution.is_some() {
                     args.all = true;
                 } else {
                     return Err(BusError::Usage(
-                        "log requires --agent <name>, --all, or --thread <ulid>".into(),
+                        "log requires --agent <name>, --all, --thread <ulid> or --execution <ulid>"
+                            .into(),
                     ));
                 }
             }
@@ -1312,6 +1390,7 @@ fn run(cli: Cli, wants_json: bool) -> Result<(), BusError> {
                 from: args.from,
                 to: args.to,
                 state: args.state,
+                execution_id: args.execution,
                 limit: args.limit,
             })?;
             if json_mode {
@@ -1624,6 +1703,7 @@ fn run(cli: Cli, wants_json: bool) -> Result<(), BusError> {
                         due_in: args.due_in,
                         dedupe_key: args.dedupe_key,
                         model: args.model,
+                        execution_id: args.execution,
                     },
                     &TaskCreateConfig {
                         runner: Some(runner.clone()),
@@ -1840,6 +1920,7 @@ fn run(cli: Cli, wants_json: bool) -> Result<(), BusError> {
                     agent: args.agent,
                     states,
                     created_after,
+                    execution_id: args.execution,
                     limit: args.limit,
                     offset: args.offset,
                 })?;
@@ -1908,7 +1989,7 @@ fn run(cli: Cli, wants_json: bool) -> Result<(), BusError> {
                 } else {
                     print_task_detail(&show.task);
                     if let Some(dispatch) = &show.task.dispatch {
-                        let alive = processes.contains_key(&dispatch.id);
+                        let alive = dispatch_runner_alive(dispatch, processes.get(&dispatch.id));
                         println!(
                             "alive: {} lease_until: {} log: {}",
                             alive,
@@ -2213,6 +2294,7 @@ fn run(cli: Cli, wants_json: bool) -> Result<(), BusError> {
                         agent: args.agent,
                         states: vec!["ready".into()],
                         created_after: None,
+                        execution_id: None,
                         limit: args.limit,
                         offset: 0,
                     })?;
@@ -2560,6 +2642,109 @@ fn run(cli: Cli, wants_json: bool) -> Result<(), BusError> {
                 }
             }
         },
+        Commands::Execution(args) => match args.command {
+            ExecutionCommands::Create(args) => {
+                let agent = required_agent(args.agent)?;
+                let execution =
+                    store.execution_create(&agent, &args.title, args.note.as_deref())?;
+                if json_mode {
+                    print_json(&json!({ "ok": true, "execution": execution }));
+                } else {
+                    println!("created execution {}", execution.id);
+                }
+            }
+            ExecutionCommands::Show(args) => {
+                // Without an ID, show the batch the caller most likely means:
+                // the newest one.
+                let id = match args.id {
+                    Some(id) => id,
+                    None => {
+                        store
+                            .latest_execution()?
+                            .ok_or_else(|| {
+                                BusError::NotFound(
+                                    "no execution yet (start one with `bus execution create`)"
+                                        .into(),
+                                )
+                            })?
+                            .id
+                    }
+                };
+                let summary = store.execution_summary(&id)?;
+                let processes = scan_runner_processes(&store);
+                let agents: Vec<serde_json::Value> = summary
+                    .agents
+                    .iter()
+                    .map(|agent| execution_agent_json(agent, &processes))
+                    .collect();
+                if json_mode {
+                    let task_count: i64 = summary.tasks.values().sum();
+                    print_json(&json!({
+                        "ok": true,
+                        "execution": summary.execution,
+                        "tasks": summary.tasks,
+                        "task_count": task_count,
+                        "agents": agents,
+                        "agent_count": summary.agents.len(),
+                        "messages": summary.message_count,
+                        "finished": summary.finished,
+                        "last_activity_at": summary.last_activity_at,
+                    }));
+                } else {
+                    print_execution_summary(&summary, &agents);
+                }
+            }
+            ExecutionCommands::List(args) => {
+                let rows = store.execution_list(args.limit)?;
+                if json_mode {
+                    let executions: Vec<serde_json::Value> = rows
+                        .iter()
+                        .map(|row| {
+                            json!({
+                                "id": row.execution.id,
+                                "title": row.execution.title,
+                                "created_at": row.execution.created_at,
+                                "created_by": row.execution.created_by,
+                                "note": row.execution.note,
+                                "tasks": row.tasks,
+                                "task_count": row.tasks.values().sum::<i64>(),
+                                "agents": row.agent_count,
+                                "messages": row.message_count,
+                                "finished": row.finished,
+                                "last_activity_at": row.last_activity_at,
+                            })
+                        })
+                        .collect();
+                    print_json(&json!({
+                        "ok": true,
+                        "count": rows.len(),
+                        "executions": executions
+                    }));
+                } else if rows.is_empty() {
+                    println!("no executions");
+                } else {
+                    println!(
+                        "{:<28} {:<9} {:>6} {:>7} {:<8} {:<9} TITLE",
+                        "EXECUTION", "CREATED", "AGENTS", "TASKS", "STATE", "ACTIVITY"
+                    );
+                    for row in &rows {
+                        let total = row.tasks.values().sum::<i64>();
+                        let open = row.tasks.get("ready").copied().unwrap_or(0)
+                            + row.tasks.get("dispatched").copied().unwrap_or(0);
+                        println!(
+                            "{:<28} {:<9} {:>6} {:>7} {:<8} {:<9} {}",
+                            row.execution.id,
+                            ago_ms(time_ms(&row.execution.created_at)),
+                            row.agent_count,
+                            format!("{}/{}", total - open, total),
+                            if row.finished { "finished" } else { "running" },
+                            ago_ms(row.last_activity_at.as_deref().and_then(time_ms)),
+                            one_line(&row.execution.title, 60)
+                        );
+                    }
+                }
+            }
+        },
         Commands::Group(args) => match args.command {
             GroupCommands::Add(args) => {
                 let changed = store.group_add(&args.name, &args.agents)?;
@@ -2628,6 +2813,7 @@ fn run(cli: Cli, wants_json: bool) -> Result<(), BusError> {
                     meta,
                     dedupe_key: None,
                     expires_in: None,
+                    execution_id: args.execution,
                 },
                 args.timeout,
             )?;
@@ -2695,12 +2881,17 @@ fn run(cli: Cli, wants_json: bool) -> Result<(), BusError> {
                     "messages": result.messages,
                     "tasks": result.tasks,
                     "dispatches": result.dispatches,
-                    "groups": result.groups
+                    "groups": result.groups,
+                    "executions": result.executions
                 }));
             } else {
                 println!(
-                    "imported messages={} tasks={} dispatches={} groups={}",
-                    result.messages, result.tasks, result.dispatches, result.groups
+                    "imported messages={} tasks={} dispatches={} groups={} executions={}",
+                    result.messages,
+                    result.tasks,
+                    result.dispatches,
+                    result.groups,
+                    result.executions
                 );
             }
         }
@@ -2717,18 +2908,22 @@ fn run(cli: Cli, wants_json: bool) -> Result<(), BusError> {
             }
         }
         Commands::Gc(args) => {
-            let result = store.gc(
-                args.older_than_days,
-                args.pending_older_than_days,
-                args.dry_run,
-                args.vacuum,
-            )?;
+            let result = store.gc_with_options(&GcOptions {
+                older_than_days: args.older_than_days,
+                pending_older_than_days: args.pending_older_than_days,
+                tasks_older_than_days: args.tasks_older_than_days,
+                logs_older_than_days: args.logs_older_than_days,
+                dry_run: args.dry_run,
+                vacuum: args.vacuum,
+            })?;
             if json_mode {
                 print_json(&json!({
                     "ok": true,
                     "acked_deleted": result.acked_deleted,
                     "dead_deleted": result.dead_deleted,
                     "pending_deleted": result.pending_deleted,
+                    "tasks_deleted": result.tasks_deleted,
+                    "logs_deleted": result.logs_deleted,
                     "dry_run": result.dry_run,
                     "vacuumed": result.vacuumed
                 }));
@@ -2739,10 +2934,12 @@ fn run(cli: Cli, wants_json: bool) -> Result<(), BusError> {
                     "deleted"
                 };
                 println!(
-                    "{verb} acked={} dead={} pending={} vacuumed={}",
+                    "{verb} acked={} dead={} pending={} tasks={} logs={} vacuumed={}",
                     result.acked_deleted,
                     result.dead_deleted,
                     result.pending_deleted,
+                    result.tasks_deleted,
+                    result.logs_deleted,
                     result.vacuumed
                 );
             }
@@ -2909,8 +3106,7 @@ fn resolve_runner_cwd(cwd: Option<PathBuf>) -> Result<PathBuf, BusError> {
 }
 
 fn task_log_path(store: &Store, task_id: &str) -> Result<PathBuf, BusError> {
-    let db = fs::canonicalize(store.path()).unwrap_or_else(|_| store.path().to_path_buf());
-    let dir = db.parent().unwrap_or_else(|| Path::new(".")).join("logs");
+    let dir = store.logs_dir();
     fs::create_dir_all(&dir)
         .map_err(|e| BusError::Invalid(format!("create log directory {}: {e}", dir.display())))?;
     #[cfg(unix)]
@@ -3072,18 +3268,14 @@ fn start_task_runner(
             return Err(e);
         }
     };
-    let stdout = match open_task_log(&log) {
+    // The supervisor's stdout is only its `executed` line: keep it out of the
+    // log so the log ends with the runner's own output. Its stderr (heartbeat
+    // warnings, the failure reason) is part of the record and stays.
+    let stderr = match open_task_log(&log) {
         Ok(file) => file,
         Err(e) => {
             release_claim(store, &task.id, &run_agent, &claim.dispatch_id);
             return Err(e);
-        }
-    };
-    let stderr = match stdout.try_clone() {
-        Ok(file) => file,
-        Err(e) => {
-            release_claim(store, &task.id, &run_agent, &claim.dispatch_id);
-            return Err(BusError::Invalid(format!("clone log handle: {e}")));
         }
     };
     let mut command = Command::new(exe);
@@ -3105,7 +3297,7 @@ fn start_task_runner(
         .arg("--log")
         .arg(&log)
         .stdin(Stdio::null())
-        .stdout(stdout)
+        .stdout(Stdio::null())
         .stderr(stderr);
     if let Some(secs) = timeout {
         command.arg("--timeout").arg(secs.to_string());
@@ -3150,6 +3342,10 @@ fn start_task_runner(
         Some(&log.display().to_string()),
     ) {
         let _ = kill_runner(child.id(), 2);
+        // Give the task back to the queue: left alone it stays `dispatched`
+        // with no runner until the lease expires. This also stops a runner the
+        // supervisor managed to start and record before it was killed.
+        release_claim(store, &task.id, &run_agent, &claim.dispatch_id);
         let _ = store.set_task_run_state(
             &task.id,
             Some("runner_start_failed"),
@@ -3412,10 +3608,6 @@ fn task_log_text(
     }))
 }
 
-fn task_is_terminal(state: &str) -> bool {
-    matches!(state, "completed" | "failed" | "canceled" | "blocked")
-}
-
 fn print_task_log_follow(
     store: &Store,
     task_id: &str,
@@ -3530,6 +3722,201 @@ fn print_task_log_follow(
     Ok(())
 }
 
+fn time_ms(value: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|time| time.timestamp_millis())
+}
+
+/// Soft and hard deadlines of a dispatch in epoch milliseconds, counted from
+/// when it was created.
+fn dispatch_deadlines(dispatch: &buslet::DispatchView, now: i64) -> (Option<i64>, Option<i64>) {
+    let created = time_ms(&dispatch.created_at).unwrap_or(now);
+    (
+        dispatch.timeout_secs.map(|secs| created + secs * 1000),
+        dispatch.hard_timeout_secs.map(|secs| created + secs * 1000),
+    )
+}
+
+/// The last non-empty line of a runner log and the file's modification time.
+fn last_log_line(path: &Path) -> Option<(String, i64)> {
+    let tail = read_log_tail(path, 8 * 1024);
+    let line = tail.lines().rev().find(|line| !line.trim().is_empty())?;
+    let modified = fs::symlink_metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_millis() as i64;
+    Some((truncate_chars(line.trim_end(), 200), modified))
+}
+
+/// `12s ago`, `3m ago`, `2h ago`, `5d ago`; `-` when there is nothing yet.
+fn ago_ms(ms: Option<i64>) -> String {
+    let Some(ms) = ms else {
+        return "-".into();
+    };
+    let secs = ((buslet::now_ms() - ms) / 1000).max(0);
+    let (amount, unit) = if secs < 60 {
+        (secs, "s")
+    } else if secs < 3_600 {
+        (secs / 60, "m")
+    } else if secs < 86_400 {
+        (secs / 3_600, "h")
+    } else {
+        (secs / 86_400, "d")
+    };
+    format!("{amount}{unit} ago")
+}
+
+/// A single table cell: whitespace folded, control characters escaped, cut to
+/// `max` terminal columns.
+fn one_line(value: &str, max: usize) -> String {
+    let flat = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_width(&escape_control(&flat), max)
+}
+
+/// One agent's line of a batch overview, with what only this process can
+/// tell: whether the runner is alive, and what it last wrote to its log.
+fn execution_agent_json(
+    agent: &ExecutionAgent,
+    processes: &HashMap<String, RunnerProcess>,
+) -> serde_json::Value {
+    let now = buslet::now_ms();
+    let mut status = agent.status.clone();
+    let mut task_json = serde_json::Value::Null;
+    let mut last_output = None;
+    let mut output_at = None;
+    let mut activity = agent.last_activity_at.as_deref().and_then(time_ms);
+    if let Some(task) = &agent.task {
+        let mut runner_alive = false;
+        let mut overdue = false;
+        let mut log_path = None;
+        if let Some(dispatch) = &task.dispatch {
+            log_path = dispatch.log_path.clone();
+            if task.state == "dispatched" {
+                runner_alive = dispatch_runner_alive(dispatch, processes.get(&dispatch.id));
+                overdue = dispatch_deadlines(dispatch, now)
+                    .0
+                    .is_some_and(|deadline| now >= deadline);
+                if !runner_alive {
+                    status = "lost".into();
+                } else if overdue {
+                    status = "overdue".into();
+                }
+            }
+        }
+        if let Some(path) = &log_path
+            && let Some((line, modified)) = last_log_line(Path::new(path))
+        {
+            last_output = Some(line);
+            output_at = Some(buslet::format_time(modified));
+            activity = Some(activity.map_or(modified, |at| at.max(modified)));
+        }
+        task_json = json!({
+            "id": task.id,
+            "title": task.title,
+            "state": task.state,
+            "overdue": overdue,
+            "runner_alive": runner_alive,
+            "log_path": log_path,
+        });
+    }
+    // The message points back to `bus log`; only its start is copied here.
+    let last_message = agent.last_message.as_ref().map(|message| {
+        json!({
+            "id": message.id,
+            "from": message.from_agent,
+            "to": message.to_agent,
+            "kind": message.kind,
+            "created_at": message.created_at,
+            "body": truncate_chars(&message.body, 200),
+        })
+    });
+    json!({
+        "agent": agent.agent,
+        "status": status,
+        "tasks": agent.tasks,
+        "task": task_json,
+        "last_output": last_output,
+        "output_at": output_at,
+        "last_message": last_message,
+        "last_activity_at": format_opt_time(activity),
+        "updated_secs_ago": activity.map(|at| ((now - at) / 1000).max(0)),
+    })
+}
+
+fn print_execution_summary(summary: &ExecutionSummary, agents: &[serde_json::Value]) {
+    let execution = &summary.execution;
+    let count = |state: &str| summary.tasks.get(state).copied().unwrap_or(0);
+    // Only the states with something in them, in a fixed order.
+    let breakdown: Vec<String> = [
+        "dispatched",
+        "ready",
+        "completed",
+        "failed",
+        "blocked",
+        "canceled",
+    ]
+    .iter()
+    .filter(|state| count(state) > 0)
+    .map(|state| format!("{state} {}", count(state)))
+    .collect();
+    println!(
+        "execution {}  {}",
+        execution.id,
+        one_line(&execution.title, 120)
+    );
+    println!(
+        "created {} by {} · {} ({}) · {} · {} · last activity {}",
+        execution.created_at,
+        escape_control(&execution.created_by),
+        counted(summary.tasks.values().sum::<i64>(), "task"),
+        if breakdown.is_empty() {
+            "none".to_string()
+        } else {
+            breakdown.join(", ")
+        },
+        counted(agents.len() as i64, "agent"),
+        counted(summary.message_count, "message"),
+        ago_ms(summary.last_activity_at.as_deref().and_then(time_ms)),
+    );
+    if agents.is_empty() {
+        println!("no agents yet");
+        return;
+    }
+    println!();
+    // Padded by terminal columns, not characters: a Chinese title is two
+    // columns per character.
+    println!(
+        "{} {} {} {} {:>10}",
+        pad_cell("AGENT", 14),
+        pad_cell("STATUS", 8),
+        pad_cell("TASK", 36),
+        pad_cell("LAST OUTPUT / MESSAGE", 48),
+        "UPDATED"
+    );
+    for agent in agents {
+        let recent = agent["last_output"]
+            .as_str()
+            .or_else(|| agent["last_message"]["body"].as_str())
+            .map(|text| one_line(text, 48))
+            .unwrap_or_else(|| "-".into());
+        println!(
+            "{} {} {} {} {:>10}",
+            pad_cell(&escape_control(agent["agent"].as_str().unwrap_or("-")), 14),
+            pad_cell(agent["status"].as_str().unwrap_or("-"), 8),
+            pad_cell(
+                &one_line(agent["task"]["title"].as_str().unwrap_or("-"), 36),
+                36
+            ),
+            pad_cell(&recent, 48),
+            // "3s ago" is ASCII, so character padding lines it up.
+            ago_ms(agent["last_activity_at"].as_str().and_then(time_ms)),
+        );
+    }
+}
+
 fn enrich_task_json(
     task: &TaskView,
     processes: &HashMap<String, RunnerProcess>,
@@ -3538,7 +3925,7 @@ fn enrich_task_json(
     if let Some(obj) = value.as_object_mut()
         && let Some(dispatch) = &task.dispatch
     {
-        let alive = processes.contains_key(&dispatch.id);
+        let alive = dispatch_runner_alive(dispatch, processes.get(&dispatch.id));
         obj.insert("alive".into(), json!(alive));
         obj.insert("runner_alive".into(), json!(alive));
         if let Ok(lease) = chrono::DateTime::parse_from_rfc3339(&dispatch.lease_until) {
@@ -3546,11 +3933,7 @@ fn enrich_task_json(
             obj.insert("lease_remaining_secs".into(), json!(remaining / 1000));
         }
         let now = buslet::now_ms();
-        let created = chrono::DateTime::parse_from_rfc3339(&dispatch.created_at)
-            .map(|value| value.timestamp_millis())
-            .unwrap_or(now);
-        let soft_deadline = dispatch.timeout_secs.map(|secs| created + secs * 1000);
-        let hard_deadline = dispatch.hard_timeout_secs.map(|secs| created + secs * 1000);
+        let (soft_deadline, hard_deadline) = dispatch_deadlines(dispatch, now);
         let overdue =
             task.state == "dispatched" && soft_deadline.is_some_and(|deadline| now >= deadline);
         let hard_overdue =
@@ -3912,6 +4295,7 @@ fn runner_snapshot(store: &Store) -> Result<Vec<RunnerRow>, BusError> {
         agent: None,
         states: vec!["dispatched".into()],
         created_after: None,
+        execution_id: None,
         limit: 1000,
         offset: 0,
     })?;
@@ -3958,15 +4342,27 @@ fn runner_snapshot(store: &Store) -> Result<Vec<RunnerRow>, BusError> {
 }
 
 fn runner_row_alive(row: &RunnerRow) -> bool {
-    if row.process.is_some() {
+    dispatch_runner_alive(&row.dispatch, row.process.as_ref())
+}
+
+/// Whether a dispatch still has a runner behind it. The /proc scan (Linux) is
+/// authoritative when it knows the dispatch; otherwise fall back to the pid
+/// persisted for it, the only signal on platforms without /proc.
+fn dispatch_runner_alive(dispatch: &buslet::DispatchView, process: Option<&RunnerProcess>) -> bool {
+    if process.is_some() {
         return true;
     }
-    let pid = row
-        .dispatch
+    // Only a live dispatch can have a runner to find: once it is finished or
+    // abandoned the persisted pid may belong to an unrelated process.
+    dispatch.state == "dispatched" && persisted_dispatch_alive(dispatch)
+}
+
+fn persisted_dispatch_alive(dispatch: &buslet::DispatchView) -> bool {
+    let pid = dispatch
         .runner_pid
-        .or(row.dispatch.runner_pgid)
+        .or(dispatch.runner_pgid)
         .and_then(|pid| u32::try_from(pid).ok());
-    let created_ms = chrono::DateTime::parse_from_rfc3339(&row.dispatch.created_at)
+    let created_ms = chrono::DateTime::parse_from_rfc3339(&dispatch.created_at)
         .map(|value| value.timestamp_millis())
         .unwrap_or(0);
     match pid {
@@ -4024,6 +4420,7 @@ fn runner_row_json(row: &RunnerRow) -> serde_json::Value {
     })
 }
 
+#[cfg(target_os = "linux")]
 fn flag_value(args: &[String], flag: &str) -> Option<String> {
     args.iter()
         .position(|arg| arg == flag)
@@ -4430,6 +4827,81 @@ fn truncate_chars(value: &str, max: usize) -> String {
     out
 }
 
+/// Terminal columns a character takes: two for CJK, fullwidth and emoji,
+/// none for combining marks, one for everything else. Exact for Chinese and
+/// Japanese text, and close enough elsewhere to line up a table.
+fn char_width(ch: char) -> usize {
+    match ch as u32 {
+        0x0300..=0x036F
+        | 0x200B..=0x200F
+        | 0x2060..=0x2064
+        | 0xFE00..=0xFE0F
+        | 0xFE20..=0xFE2F
+        | 0xFEFF => 0,
+        0x1100..=0x115F
+        | 0x2E80..=0x303E
+        | 0x3041..=0x33FF
+        | 0x3400..=0x4DBF
+        | 0x4E00..=0x9FFF
+        | 0xA000..=0xA4CF
+        | 0xA960..=0xA97F
+        | 0xAC00..=0xD7A3
+        | 0xF900..=0xFAFF
+        | 0xFE10..=0xFE19
+        | 0xFE30..=0xFE6F
+        | 0xFF00..=0xFF60
+        | 0xFFE0..=0xFFE6
+        | 0x1F300..=0x1F64F
+        | 0x1F680..=0x1F6FF
+        | 0x1F900..=0x1F9FF
+        | 0x1FA70..=0x1FAFF
+        | 0x20000..=0x2FFFD
+        | 0x30000..=0x3FFFD => 2,
+        _ => 1,
+    }
+}
+
+fn display_width(text: &str) -> usize {
+    text.chars().map(char_width).sum()
+}
+
+/// `value` cut to at most `max` terminal columns, ending in `…` when cut.
+fn truncate_width(value: &str, max: usize) -> String {
+    if display_width(value) <= max {
+        return value.to_string();
+    }
+    let mut out = String::new();
+    let mut width = 0;
+    for ch in value.chars() {
+        width += char_width(ch);
+        // One column is kept for the ellipsis.
+        if width >= max {
+            break;
+        }
+        out.push(ch);
+    }
+    out.push('…');
+    out
+}
+
+/// `text` followed by spaces up to `width` terminal columns.
+fn pad_cell(text: &str, width: usize) -> String {
+    format!(
+        "{}{}",
+        text,
+        " ".repeat(width.saturating_sub(display_width(text)))
+    )
+}
+
+/// `1 task`, `2 tasks`.
+fn counted(n: i64, noun: &str) -> String {
+    if n == 1 {
+        format!("{n} {noun}")
+    } else {
+        format!("{n} {noun}s")
+    }
+}
+
 // Keep the generated clap command referenced so `--help` stays complete.
 #[allow(dead_code)]
 fn _command() -> clap::Command {
@@ -4438,3 +4910,36 @@ fn _command() -> clap::Command {
 
 #[allow(dead_code)]
 fn _ack_shape(_: AckOutcome) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_width_counts_cjk_as_two_columns() {
+        assert_eq!(display_width("abc"), 3);
+        // Eight wide characters, then " (codex)".
+        assert_eq!(display_width("审计：未提交改动 (codex)"), 16 + 8);
+        assert_eq!(display_width("e\u{301}"), 1);
+        assert_eq!(display_width("🚀"), 2);
+    }
+
+    #[test]
+    fn truncate_width_and_pad_cell_fit_the_column() {
+        let long = "审计未提交改动审查 src/lib.rs 的 claim 事务并给出结论";
+        let cut = truncate_width(long, 36);
+        assert!(display_width(&cut) <= 36, "{cut}");
+        assert!(cut.ends_with('…'));
+        assert_eq!(truncate_width("short", 36), "short");
+        assert_eq!(display_width(&pad_cell(&cut, 40)), 40);
+        // Wider than the column: kept as is, never cut here.
+        assert_eq!(pad_cell("工具", 2), "工具");
+    }
+
+    #[test]
+    fn counted_uses_the_singular_for_one() {
+        assert_eq!(counted(1, "task"), "1 task");
+        assert_eq!(counted(0, "task"), "0 tasks");
+        assert_eq!(counted(3, "message"), "3 messages");
+    }
+}

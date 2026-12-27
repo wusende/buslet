@@ -1,4 +1,7 @@
-use buslet::{BusError, ClaimQuery, LogFilter, ReplyReq, SendReq, Store, now_ms};
+use buslet::{
+    BusError, ClaimQuery, GcOptions, LogFilter, ReplyReq, SendReq, Store, TaskCreateReq,
+    TaskDoneReq, TaskListFilter, now_ms,
+};
 use rusqlite::{Connection, params};
 use serde_json::Value;
 use std::io::Write;
@@ -27,6 +30,7 @@ fn send(store: &Store, from: &str, to: &str, body: &str) -> String {
             meta: None,
             dedupe_key: None,
             expires_in: None,
+            execution_id: None,
         })
         .unwrap();
     batch.messages[0].id.clone()
@@ -263,6 +267,7 @@ fn dedupe_key_is_idempotent() {
         meta: None,
         dedupe_key: Some("T1".into()),
         expires_in: None,
+        execution_id: None,
     };
     let first = store.send(&req).unwrap().messages.remove(0);
     let mut second_req = req.clone();
@@ -287,6 +292,7 @@ fn expired_message_is_marked_dead() {
             meta: None,
             dedupe_key: None,
             expires_in: Some(1),
+            execution_id: None,
         })
         .unwrap();
     std::thread::sleep(std::time::Duration::from_millis(1100));
@@ -709,7 +715,7 @@ fn watch_once_prints_history_without_claiming() {
 }
 
 #[test]
-fn v1_database_migrates_to_v7() {
+fn v1_database_migrates_to_v8() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v1.db");
     let conn = Connection::open(&path).unwrap();
@@ -750,7 +756,8 @@ fn v1_database_migrates_to_v7() {
     let store = Store::new(path);
     let outcome = store.init().unwrap();
     assert!(outcome.migrated);
-    assert_eq!(outcome.schema_version, 7);
+    assert_eq!(outcome.schema_version, 8);
+    assert_v8_schema(store.path());
 
     let conn = Connection::open(store.path()).unwrap();
     let mut stmt = conn
@@ -792,6 +799,7 @@ fn v1_database_migrates_to_v7() {
             meta: None,
             dedupe_key: None,
             expires_in: None,
+            execution_id: None,
         })
         .unwrap()
         .messages
@@ -956,6 +964,7 @@ fn message_task_link_and_filter() {
             meta: None,
             dedupe_key: None,
             expires_in: None,
+            execution_id: None,
         })
         .unwrap();
     let message_id = batch.messages[0].id.clone();
@@ -990,6 +999,7 @@ fn message_task_link_and_filter() {
             meta: None,
             dedupe_key: None,
             expires_in: None,
+            execution_id: None,
         }),
         Err(BusError::NotFound(_))
     ));
@@ -1110,6 +1120,7 @@ fn broadcast_and_groups() {
             meta: None,
             dedupe_key: None,
             expires_in: None,
+            execution_id: None,
         })
         .unwrap();
     assert_eq!(group_batch.messages.len(), 2);
@@ -1133,6 +1144,7 @@ fn broadcast_and_groups() {
             meta: None,
             dedupe_key: None,
             expires_in: None,
+            execution_id: None,
         })
         .unwrap();
     assert!(all_batch.messages.len() >= 2);
@@ -1180,6 +1192,7 @@ fn request_and_await_reply() {
                 meta: None,
                 dedupe_key: None,
                 expires_in: None,
+                execution_id: None,
             },
             5,
         )
@@ -1294,6 +1307,795 @@ fn gc_vacuum_removes_acked() {
 }
 
 #[test]
+fn gc_deletes_old_finished_tasks_with_dispatches_and_logs() {
+    let (_dir, path, store) = setup();
+    let create = |title: &str| {
+        store
+            .task_create(&TaskCreateReq {
+                created_by: "coord".into(),
+                title: title.into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .task
+            .id
+            .clone()
+    };
+    let done = create("done");
+    let claim = store.task_claim_one(&done, "worker", 1800).unwrap();
+    store
+        .task_done(&TaskDoneReq {
+            task_id: done.clone(),
+            agent: "worker".into(),
+            dispatch_id: claim.dispatch_id,
+            result: None,
+        })
+        .unwrap();
+    let queued = create("queued");
+    let logs = store.logs_dir();
+    std::fs::create_dir_all(&logs).unwrap();
+    let done_log = logs.join(format!("{done}.log"));
+    std::fs::write(&done_log, "output").unwrap();
+    let conn = Connection::open(&path).unwrap();
+    conn.execute(
+        "UPDATE tasks SET updated_at=?1 WHERE id=?2",
+        params![now_ms() - 40 * 86_400_000, done],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Tasks and their logs are opt-in: the library defaults leave both alone.
+    let result = store.gc(30, 0, false, false).unwrap();
+    assert_eq!(result.tasks_deleted, 0);
+    assert_eq!(result.logs_deleted, 0);
+
+    let gc = |args: &[&str]| {
+        let output = bin(&path).args(["gc"]).args(args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        json_stdout(&output)
+    };
+    let result = store
+        .gc_with_options(&GcOptions {
+            tasks_older_than_days: 30,
+            dry_run: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(result.tasks_deleted, 1);
+    assert_eq!(result.logs_deleted, 1);
+    assert!(store.task_show(&done).is_ok());
+    assert!(done_log.is_file());
+
+    let value = gc(&["--tasks-older-than-days", "30", "--json"]);
+    assert_eq!(value["tasks_deleted"], 1, "{value}");
+    assert_eq!(value["logs_deleted"], 1);
+    assert!(matches!(store.task_show(&done), Err(BusError::NotFound(_))));
+    assert!(!done_log.exists());
+    assert_eq!(store.task_show(&queued).unwrap().task.state, "ready");
+    let conn = Connection::open(&path).unwrap();
+    let dispatches: i64 = conn
+        .query_row("SELECT COUNT(*) FROM dispatches", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(dispatches, 0, "dispatches follow their task");
+
+    let output = bin(&path)
+        .args(["gc", "--tasks-older-than-days", "99999", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(json_stdout(&output)["error"]["code"], "INVALID");
+}
+
+#[test]
+fn gc_prunes_old_logs_of_finished_tasks_only() {
+    let (_dir, path, store) = setup();
+    let create = |title: &str| {
+        store
+            .task_create(&TaskCreateReq {
+                created_by: "coord".into(),
+                title: title.into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .task
+            .id
+            .clone()
+    };
+    let finished = create("finished");
+    store.task_cancel(&finished, "coord", None).unwrap();
+    let fresh = create("finished a moment ago");
+    store.task_cancel(&fresh, "coord", None).unwrap();
+    let queued = create("still queued");
+    let gone = create("task deleted elsewhere");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute("DELETE FROM tasks WHERE id=?1", params![gone])
+        .unwrap();
+    drop(conn);
+
+    let logs = store.logs_dir();
+    std::fs::create_dir_all(&logs).unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 86_400);
+    let write_log = |name: &str, modified: Option<std::time::SystemTime>| {
+        let path = logs.join(name);
+        std::fs::write(&path, "runner output\n").unwrap();
+        if let Some(modified) = modified {
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+        }
+        path
+    };
+    let stale = write_log(&format!("{finished}.log"), Some(old));
+    let fresh_log = write_log(&format!("{fresh}.log"), None);
+    let queued_log = write_log(&format!("{queued}.log"), Some(old));
+    let orphan = write_log(&format!("{gone}.log"), Some(old));
+    let other = write_log("notes.txt", Some(old));
+
+    // A dry run counts and leaves everything in place.
+    let output = bin(&path)
+        .args(["gc", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let value = json_stdout(&output);
+    assert_eq!(value["logs_deleted"], 2, "{value}");
+    assert_eq!(value["tasks_deleted"], 0);
+    assert!(stale.is_file() && orphan.is_file());
+
+    // Defaults: logs of finished or deleted tasks older than 30 days go. A
+    // queued task keeps its log, a fresh log is too young, and a file that is
+    // not named after a task is never touched.
+    let output = bin(&path).args(["gc"]).output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("logs=2"), "stdout={stdout}");
+    assert!(!stale.exists());
+    assert!(!orphan.exists());
+    assert!(fresh_log.is_file());
+    assert!(queued_log.is_file(), "a queued task keeps its log");
+    assert!(other.is_file(), "only <task ULID>.log files are touched");
+    assert!(store.task_show(&finished).is_ok(), "tasks are opt-in");
+    assert!(store.task_show(&queued).is_ok());
+}
+
+#[test]
+fn execution_show_lines_up_columns_for_wide_text() {
+    let (dir, path, _store) = setup();
+    let execution_id = json_stdout(
+        &bin(&path)
+            .args([
+                "execution",
+                "create",
+                "--agent",
+                "audit-coord",
+                "--title",
+                "审计：未提交改动",
+                "--json",
+            ])
+            .output()
+            .unwrap(),
+    )["execution"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let slow = write_stub(
+        &dir,
+        "slow.sh",
+        "#!/bin/sh\ncat >/dev/null\necho 'Reading src/lib.rs'\nsleep 30\n",
+    );
+    let quick = write_stub(
+        &dir,
+        "quick.sh",
+        "#!/bin/sh\ncat >/dev/null\necho '## 审计报告：没有阻塞问题'\n",
+    );
+    let long_title = "审计：buslet 未提交改动的完整审查，覆盖 src/lib.rs 的 claim 事务与迁移阶梯";
+    let create = |owner: &str, title: &str, stub: Option<&Path>| -> Value {
+        let mut cmd = bin(&path);
+        let mut args = vec![
+            "task",
+            "create",
+            "--agent",
+            "audit-coord",
+            "--execution",
+            &execution_id,
+            "--title",
+            title,
+            "--owner",
+            owner,
+            "--json",
+        ];
+        if let Some(stub) = stub {
+            cmd.env("BUS_OPENCODE_BIN", stub);
+            args.extend(["--run", "--trusted"]);
+        }
+        json_stdout(&cmd.args(args).output().unwrap())
+    };
+    // Exactly 36 columns: kept whole. The last one is cut.
+    let running = create(
+        "audit-mimo",
+        "审计：未提交的改动 (mimo-v2.6-flash)",
+        Some(&slow),
+    );
+    let done = create("audit-glm", "审计：未提交改动", Some(&quick));
+    create("audit-ds", long_title, None);
+    wait_task_state(&path, done["task"]["id"].as_str().unwrap(), "completed");
+    bin(&path)
+        .args([
+            "send",
+            "--agent",
+            "audit-coord",
+            "--to",
+            "audit-mimo",
+            "--execution",
+            &execution_id,
+            "--body",
+            "顺便看下 README",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    // The running agent shows as `running` before its first output line is
+    // in the log; wait for the line instead of guessing.
+    let show = || {
+        json_stdout(
+            &bin(&path)
+                .args(["execution", "show", "--json"])
+                .output()
+                .unwrap(),
+        )
+    };
+    let mut shown = false;
+    for _ in 0..100 {
+        let value = show();
+        let output = value["agents"]
+            .as_array()
+            .and_then(|agents| agents.iter().find(|agent| agent["agent"] == "audit-mimo"))
+            .and_then(|agent| agent["last_output"].as_str());
+        if output == Some("Reading src/lib.rs") {
+            shown = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(shown, "the running agent's output line never showed up");
+
+    let output = bin(&path).args(["execution", "show"]).output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("3 tasks (dispatched 1, ready 1, completed 1) · 3 agents · 1 message ·"),
+        "{stdout}"
+    );
+    // Cells are padded by terminal columns, not by character count: every
+    // line of the table is as wide as its header, wide and cut cells included.
+    let width = |line: &str| {
+        line.chars()
+            .map(|c| {
+                if ('\u{2E80}'..='\u{FFEF}').contains(&c) {
+                    2
+                } else {
+                    1
+                }
+            })
+            .sum::<usize>()
+    };
+    let lines: Vec<&str> = stdout.lines().collect();
+    let header = lines
+        .iter()
+        .position(|line| line.starts_with("AGENT"))
+        .unwrap();
+    let table = &lines[header..];
+    assert_eq!(table.len(), 4, "{stdout}");
+    assert_eq!(width(table[0]), 14 + 1 + 8 + 1 + 36 + 1 + 48 + 1 + 10);
+    for line in table {
+        assert_eq!(width(line), width(table[0]), "{stdout}");
+    }
+    assert!(
+        table
+            .iter()
+            .any(|line| line.contains("running") && line.contains("Reading src/lib.rs")),
+        "{stdout}"
+    );
+    assert!(
+        table
+            .iter()
+            .any(|line| line.contains("done") && line.contains("审计报告：没有阻塞问题")),
+        "{stdout}"
+    );
+    let cut = table.iter().find(|line| line.contains("audit-ds")).unwrap();
+    assert!(cut.contains('…'), "{cut}");
+    assert!(!cut.contains("迁移阶梯"), "{cut}");
+
+    // Cancel stops the stub runner; do not leave it behind.
+    let output = bin(&path)
+        .args([
+            "task",
+            "cancel",
+            running["task"]["id"].as_str().unwrap(),
+            "--agent",
+            "audit-coord",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+}
+
+#[test]
+fn execution_show_reports_each_agent_state() {
+    let (dir, path, _store) = setup();
+    let output = bin(&path)
+        .args([
+            "execution",
+            "create",
+            "--agent",
+            "audit-coord",
+            "--title",
+            "审计：未提交改动",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let execution_id = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .strip_prefix("created execution ")
+        .expect("human output prints the id")
+        .to_string();
+
+    let slow = write_stub(
+        &dir,
+        "slow.sh",
+        "#!/bin/sh\ncat >/dev/null\necho working\nsleep 30\n",
+    );
+    let quick = write_stub(
+        &dir,
+        "quick.sh",
+        "#!/bin/sh\ncat >/dev/null\necho '## 审计报告'\n",
+    );
+    let missing = dir.path().join("no-such-runner");
+    let spawn = |owner: &str, runner: &str, runner_bin: Option<(&str, &Path)>| -> Value {
+        let mut cmd = bin(&path);
+        if let Some((name, value)) = runner_bin {
+            cmd.env(name, value);
+        }
+        json_stdout(
+            &cmd.args([
+                "task",
+                "create",
+                "--agent",
+                "audit-coord",
+                "--execution",
+                &execution_id,
+                "--title",
+                "audit",
+                "--owner",
+                owner,
+                "--runner",
+                runner,
+                "--run",
+                "--trusted",
+                "--json",
+            ])
+            .output()
+            .unwrap(),
+        )
+    };
+    let running = spawn("audit-mimo", "opencode", Some(("BUS_OPENCODE_BIN", &slow)));
+    assert_eq!(running["run"]["started"], true);
+    let done = spawn("audit-glm", "claude", Some(("BUS_CLAUDE_BIN", &quick)));
+    let failed = spawn("audit-ds", "codex", Some(("BUS_CODEX_BIN", &missing)));
+    for (task, state) in [(&done, "completed"), (&failed, "failed")] {
+        wait_task_state(&path, task["task"]["id"].as_str().unwrap(), state);
+    }
+    // Claimed but never executed: dispatched with no runner behind it.
+    let lost = json_stdout(
+        &bin(&path)
+            .args([
+                "task",
+                "create",
+                "--agent",
+                "audit-coord",
+                "--execution",
+                &execution_id,
+                "--title",
+                "audit",
+                "--owner",
+                "audit-codex",
+                "--json",
+            ])
+            .output()
+            .unwrap(),
+    );
+    bin(&path)
+        .args(["task", "claim", "--agent", "audit-codex", "--json"])
+        .output()
+        .unwrap();
+    bin(&path)
+        .args([
+            "send",
+            "--agent",
+            "audit-coord",
+            "--to",
+            "audit-codex",
+            "--execution",
+            &execution_id,
+            "--body",
+            "provider down?",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+
+    // The running agent is `running` as soon as its supervisor is recorded;
+    // its first output line follows. Wait for that instead of guessing.
+    let show = |id: Option<&str>| {
+        let mut cmd = bin(&path);
+        cmd.args(["execution", "show"]);
+        if let Some(id) = id {
+            cmd.arg(id);
+        }
+        json_stdout(&cmd.args(["--json"]).output().unwrap())
+    };
+    let mut value = Value::Null;
+    for _ in 0..100 {
+        value = show(None);
+        let output = value["agents"]
+            .as_array()
+            .and_then(|agents| agents.iter().find(|agent| agent["agent"] == "audit-mimo"))
+            .map(|agent| agent["last_output"].clone());
+        if output.as_ref().and_then(|output| output.as_str()) == Some("working") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(value["execution"]["id"], execution_id);
+    assert_eq!(value["agent_count"], 4);
+    assert_eq!(value["task_count"], 4);
+    assert_eq!(value["messages"], 1);
+    assert_eq!(value["finished"], false);
+    let agents: std::collections::BTreeMap<String, &Value> = value["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|agent| (agent["agent"].as_str().unwrap().to_string(), agent))
+        .collect();
+    let mimo = agents["audit-mimo"];
+    assert_eq!(mimo["status"], "running", "{mimo}");
+    assert_eq!(mimo["task"]["runner_alive"], true);
+    assert_eq!(mimo["last_output"], "working");
+    let glm = agents["audit-glm"];
+    assert_eq!(glm["status"], "done", "{glm}");
+    assert_eq!(glm["last_output"], "## 审计报告");
+    assert_eq!(glm["task"]["runner_alive"], false);
+    let ds = agents["audit-ds"];
+    assert_eq!(ds["status"], "failed", "{ds}");
+    let codex = agents["audit-codex"];
+    assert_eq!(codex["status"], "lost", "{codex}");
+    assert_eq!(codex["task"]["runner_alive"], false);
+    assert_eq!(codex["last_message"]["from"], "audit-coord");
+    assert_eq!(codex["last_message"]["body"], "provider down?");
+
+    // Named by id it is the same batch.
+    assert_eq!(show(Some(&execution_id))["execution"]["id"], execution_id);
+    let output = bin(&path).args(["execution", "show"]).output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for expected in [
+        "audit-mimo",
+        "running",
+        "working",
+        "audit-glm",
+        "done",
+        "## 审计报告",
+        "audit-codex",
+        "lost",
+        "4 agents",
+    ] {
+        assert!(
+            stdout.contains(expected),
+            "stdout is missing {expected:?}:\n{stdout}"
+        );
+    }
+    let list = json_stdout(
+        &bin(&path)
+            .args(["execution", "list", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(list["count"], 1);
+    assert_eq!(list["executions"][0]["id"], execution_id);
+    assert_eq!(list["executions"][0]["agents"], 4);
+    assert_eq!(list["executions"][0]["finished"], false);
+
+    // Once nothing is queued or running the batch is finished, and a newer
+    // batch takes over as "the latest".
+    for task in [&running, &lost] {
+        bin(&path)
+            .args([
+                "task",
+                "cancel",
+                task["task"]["id"].as_str().unwrap(),
+                "--agent",
+                "audit-coord",
+            ])
+            .output()
+            .unwrap();
+    }
+    let value = show(Some(&execution_id));
+    assert_eq!(value["finished"], true, "{value}");
+    assert_eq!(value["tasks"]["canceled"], 2);
+
+    let output = bin(&path)
+        .args([
+            "execution",
+            "create",
+            "--agent",
+            "audit-coord",
+            "--title",
+            "next",
+        ])
+        .output()
+        .unwrap();
+    let next_id = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .strip_prefix("created execution ")
+        .unwrap()
+        .to_string();
+    assert_eq!(show(None)["execution"]["id"], next_id);
+    assert_eq!(show(Some(&execution_id))["execution"]["id"], execution_id);
+    assert_eq!(show(Some(&next_id))["agent_count"], 0);
+    let list = json_stdout(
+        &bin(&path)
+            .args(["execution", "list", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(list["count"], 2);
+    assert_eq!(list["executions"][0]["id"], next_id, "newest first");
+}
+#[test]
+fn execution_filters_tasks_and_messages_and_is_inherited() {
+    let (_dir, path, store) = setup();
+    // Nothing to show until a batch exists.
+    let output = bin(&path)
+        .args(["execution", "show", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(json_stdout(&output)["error"]["code"], "NOT_FOUND");
+
+    let first = store.execution_create("coord", "first", None).unwrap().id;
+    let second = store.execution_create("coord", "second", None).unwrap().id;
+    // A well-formed id that was never created.
+    let last = if second.ends_with('Z') { 'Y' } else { 'Z' };
+    let unknown = format!("{}{last}", &second[..second.len() - 1]);
+
+    // --execution has to name a batch that exists.
+    for args in [
+        vec![
+            "task",
+            "create",
+            "--agent",
+            "coord",
+            "--title",
+            "x",
+            "--execution",
+            unknown.as_str(),
+            "--json",
+        ],
+        vec![
+            "send",
+            "--agent",
+            "coord",
+            "--to",
+            "w1",
+            "--body",
+            "x",
+            "--execution",
+            unknown.as_str(),
+            "--json",
+        ],
+    ] {
+        let output = bin(&path).args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(json_stdout(&output)["error"]["code"], "NOT_FOUND");
+    }
+
+    fn send_in(
+        store: &Store,
+        to: &str,
+        body: &str,
+        execution_id: Option<String>,
+        task_id: Option<String>,
+    ) -> String {
+        store
+            .send(&SendReq {
+                agent: "coord".into(),
+                to: to.into(),
+                body: body.into(),
+                thread_id: None,
+                task_id,
+                kind: "message".into(),
+                priority: 0,
+                meta: None,
+                dedupe_key: None,
+                expires_in: None,
+                execution_id,
+            })
+            .unwrap()
+            .messages[0]
+            .id
+            .clone()
+    }
+    fn create_in(store: &Store, owner: &str, execution_id: Option<String>) -> String {
+        store
+            .task_create(&TaskCreateReq {
+                created_by: "coord".into(),
+                owner: Some(owner.into()),
+                title: "t".into(),
+                execution_id,
+                ..Default::default()
+            })
+            .unwrap()
+            .task
+            .id
+            .clone()
+    }
+    let in_first = create_in(&store, "w1", Some(first.clone()));
+    let in_second = create_in(&store, "w2", Some(second.clone()));
+    let loose = create_in(&store, "w3", None);
+
+    let list = json_stdout(
+        &bin(&path)
+            .args(["task", "list", "--execution", &first, "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(list["total"], 1);
+    assert_eq!(list["tasks"][0]["id"], in_first);
+    assert_eq!(list["tasks"][0]["execution_id"], first);
+    let all = json_stdout(
+        &bin(&path)
+            .args(["task", "list", "--json"])
+            .output()
+            .unwrap(),
+    );
+    let listed: Vec<&str> = all["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed.len(), 3);
+    assert!(listed.contains(&in_second.as_str()) && listed.contains(&loose.as_str()));
+    assert!(
+        all["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == loose)
+            .unwrap()["execution_id"]
+            .is_null()
+    );
+    let direct = send_in(&store, "w1", "direct", Some(first.clone()), None);
+    claim(&store, "w1", 10);
+    store
+        .reply(&ReplyReq {
+            parent_id: direct.clone(),
+            agent: "w1".into(),
+            body: "reply".into(),
+        })
+        .unwrap();
+    // A message about a task lands in the task's batch.
+    send_in(&store, "w2", "about the task", None, Some(in_first.clone()));
+    send_in(&store, "w2", "elsewhere", Some(second.clone()), None);
+    send_in(&store, "w2", "loose", None, None);
+
+    let log = json_stdout(
+        &bin(&path)
+            .args(["log", "--execution", &first, "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(log["count"], 3, "{log}");
+    let bodies: Vec<&str> = log["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["body"].as_str().unwrap())
+        .collect();
+    for body in ["direct", "reply", "about the task"] {
+        assert!(bodies.contains(&body), "{bodies:?}");
+    }
+    for message in log["messages"].as_array().unwrap() {
+        assert_eq!(message["execution_id"], first);
+    }
+    // It combines with --agent.
+    let log = json_stdout(
+        &bin(&path)
+            .args(["log", "--agent", "w2", "--execution", &first, "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(log["count"], 1);
+    assert_eq!(log["messages"][0]["body"], "about the task");
+    let show = json_stdout(
+        &bin(&path)
+            .args(["execution", "show", &first, "--json"])
+            .output()
+            .unwrap(),
+    );
+    let status = |name: &str| {
+        show["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["agent"] == name)
+            .map(|a| a["status"].clone())
+    };
+    assert_eq!(status("w1"), Some(serde_json::json!("queued")), "{show}");
+    assert_eq!(status("w2"), Some(serde_json::json!("idle")));
+    assert_eq!(
+        status("coord"),
+        None,
+        "the coordinator is not one of the agents"
+    );
+    assert_eq!(status("w3"), None);
+    assert_eq!(show["agent_count"], 2);
+    assert_eq!(show["messages"], 3);
+    assert_eq!(show["finished"], false);
+    // w1's latest message is its own reply, newer than the request it received.
+    let w1 = show["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["agent"] == "w1")
+        .unwrap();
+    assert_eq!(w1["last_message"]["body"], "reply");
+    assert_eq!(w1["last_message"]["from"], "w1");
+    assert_eq!(w1["task"]["id"], in_first);
+    let data = store.export().unwrap();
+    assert_eq!(data.executions.len(), 2);
+    let other_dir = tempfile::tempdir().unwrap();
+    let other = Store::new(other_dir.path().join("bus.db"));
+    other.init().unwrap();
+    let imported = other.import(&data, false).unwrap();
+    assert_eq!(imported.executions, 2);
+    let imported = other.execution_summary(&first).unwrap();
+    assert_eq!(imported.execution.title, "first");
+    assert_eq!(imported.message_count, 3);
+    assert_eq!(imported.agents.len(), 2);
+
+    // Exports made before v8 have no executions at all.
+    let mut old = serde_json::to_value(&data).unwrap();
+    old.as_object_mut().unwrap().remove("executions");
+    let old: buslet::ExportData = serde_json::from_value(old).unwrap();
+    assert!(old.executions.is_empty());
+    let imported = other.import(&old, true).unwrap();
+    assert_eq!(imported.executions, 0);
+    assert!(matches!(
+        other.execution_summary(&first),
+        Err(BusError::NotFound(_))
+    ));
+    // Tasks keep pointing at the batch that is no longer there.
+    assert_eq!(
+        other
+            .task_list(&TaskListFilter {
+                execution_id: Some(first.clone()),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
 fn task_create_dedupe_priority_and_due() {
     let (_dir, _path, store) = setup();
     let first = store
@@ -1348,7 +2150,7 @@ fn task_create_dedupe_priority_and_due() {
 }
 
 #[test]
-fn v2_database_migrates_to_v7() {
+fn v2_database_migrates_to_v8() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v2.db");
     let conn = Connection::open(&path).unwrap();
@@ -1415,7 +2217,7 @@ fn v2_database_migrates_to_v7() {
     let store = Store::new(path);
     let outcome = store.init().unwrap();
     assert!(outcome.migrated);
-    assert_eq!(outcome.schema_version, 7);
+    assert_eq!(outcome.schema_version, 8);
     let task = store
         .task_create(&buslet::TaskCreateReq {
             created_by: "coord".into(),
@@ -1617,6 +2419,7 @@ fn unknown_recipient_sets_warning_after_history_exists() {
             meta: None,
             dedupe_key: None,
             expires_in: None,
+            execution_id: None,
         })
         .unwrap();
     // The first message in a fresh database has no history to compare
@@ -1635,6 +2438,7 @@ fn unknown_recipient_sets_warning_after_history_exists() {
             meta: None,
             dedupe_key: None,
             expires_in: None,
+            execution_id: None,
         })
         .unwrap();
     assert!(
@@ -1656,6 +2460,7 @@ fn unknown_recipient_sets_warning_after_history_exists() {
             meta: None,
             dedupe_key: None,
             expires_in: None,
+            execution_id: None,
         })
         .unwrap();
     assert!(batch.warning.is_none());
@@ -1677,6 +2482,7 @@ fn log_thread_does_not_require_agent_or_all() {
             meta: None,
             dedupe_key: None,
             expires_in: None,
+            execution_id: None,
         })
         .unwrap();
     let output = bin(&path)
@@ -1760,11 +2566,16 @@ fn timeout_uses_exit_code_4() {
 }
 
 #[test]
-fn v3_database_migrates_to_v7() {
+fn v3_database_migrates_to_v8() {
     let (_dir, path, _store) = setup();
     let conn = Connection::open(&path).unwrap();
     conn.execute_batch(
-        "ALTER TABLE tasks DROP COLUMN model;
+        "DROP INDEX IF EXISTS idx_tasks_execution;
+         DROP INDEX IF EXISTS idx_messages_execution;
+         DROP TABLE executions;
+         ALTER TABLE tasks DROP COLUMN execution_id;
+         ALTER TABLE messages DROP COLUMN execution_id;
+         ALTER TABLE tasks DROP COLUMN model;
          ALTER TABLE tasks DROP COLUMN runner;
          ALTER TABLE tasks DROP COLUMN cwd;
          ALTER TABLE tasks DROP COLUMN lease_secs;
@@ -1788,7 +2599,7 @@ fn v3_database_migrates_to_v7() {
     let store = Store::new(path);
     let outcome = store.init().unwrap();
     assert!(outcome.migrated);
-    assert_eq!(outcome.schema_version, 7);
+    assert_eq!(outcome.schema_version, 8);
 
     let task = store
         .task_create(&buslet::TaskCreateReq {
@@ -1800,6 +2611,114 @@ fn v3_database_migrates_to_v7() {
         })
         .unwrap();
     assert_eq!(task.task.model.as_deref(), Some("example/model"));
+}
+
+/// Take a fresh database back to the shape v0.6.2 shipped with.
+fn downgrade_to_v7(path: &Path) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(
+        "DROP INDEX IF EXISTS idx_tasks_execution;
+         DROP INDEX IF EXISTS idx_messages_execution;
+         DROP TABLE executions;
+         ALTER TABLE tasks DROP COLUMN execution_id;
+         ALTER TABLE messages DROP COLUMN execution_id;
+         PRAGMA user_version = 7;",
+    )
+    .unwrap();
+}
+
+fn assert_v8_schema(path: &Path) {
+    let conn = Connection::open(path).unwrap();
+    for (table, column) in [("messages", "execution_id"), ("tasks", "execution_id")] {
+        let present: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name=?2",
+                params![table, column],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(present, 1, "{table}.{column} missing after migration");
+    }
+    let present: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='executions'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(present, 1, "executions table missing after migration");
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, buslet::SCHEMA_VERSION);
+}
+
+#[test]
+fn v7_database_migrates_to_v8_and_keeps_data() {
+    let (_dir, path, store) = setup();
+    // Data written by a v7 binary must come through the migration untouched.
+    let message = send(&store, "coord", "worker", "written under v7");
+    let task = store
+        .task_create(&TaskCreateReq {
+            created_by: "coord".into(),
+            title: "created under v7".into(),
+            ..Default::default()
+        })
+        .unwrap()
+        .task
+        .id
+        .clone();
+    downgrade_to_v7(&path);
+    let filter = TaskListFilter {
+        limit: 10,
+        ..Default::default()
+    };
+    assert!(matches!(store.status(), Err(BusError::SchemaTooOld(7))));
+    assert!(matches!(
+        store.task_list(&filter),
+        Err(BusError::SchemaTooOld(7))
+    ));
+
+    let outcome = store.init().unwrap();
+    assert!(outcome.migrated);
+    assert_eq!(outcome.schema_version, buslet::SCHEMA_VERSION);
+    assert_v8_schema(&path);
+
+    let messages = store
+        .log(&LogFilter {
+            all: true,
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].id, message);
+    assert_eq!(messages[0].execution_id, None);
+    let tasks = store.task_list(&filter).unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].id, task);
+    assert_eq!(tasks[0].execution_id, None);
+
+    // The new column works right away.
+    let execution = store
+        .execution_create("coord", "created under v8", None)
+        .unwrap();
+    let created = store
+        .task_create(&TaskCreateReq {
+            created_by: "coord".into(),
+            title: "created under v8".into(),
+            execution_id: Some(execution.id.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        created.task.execution_id.as_deref(),
+        Some(execution.id.as_str())
+    );
+    assert_eq!(store.task_list(&filter).unwrap().len(), 2);
+
+    let again = store.init().unwrap();
+    assert!(!again.migrated && !again.created);
 }
 
 #[test]
@@ -1875,7 +2794,7 @@ fn import_accepts_export_without_model() {
 fn task_create_queues_by_default_and_run_starts_runner() {
     let (_dir, path, _store) = setup();
     let output = bin(&path)
-        .env("BUS_OPENCODE_BIN", "/bin/true")
+        .env("BUS_OPENCODE_BIN", true_bin())
         .args([
             "task",
             "create",
@@ -1902,7 +2821,7 @@ fn task_create_queues_by_default_and_run_starts_runner() {
     assert_eq!(value["task"]["state"], "ready");
 
     let output = bin(&path)
-        .env("BUS_OPENCODE_BIN", "/bin/true")
+        .env("BUS_OPENCODE_BIN", true_bin())
         .args([
             "task",
             "create",
@@ -2185,6 +3104,91 @@ fn runner_list_shows_dispatched_task_without_process() {
 }
 
 #[test]
+fn live_runner_is_alive_in_task_and_runner_views() {
+    let (dir, path, _store) = setup();
+    let stub = write_stub(&dir, "slow.sh", "#!/bin/sh\ncat >/dev/null\nsleep 30\n");
+    let output = bin(&path)
+        .env("BUS_OPENCODE_BIN", &stub)
+        .args([
+            "task",
+            "create",
+            "--agent",
+            "coord",
+            "--owner",
+            "worker",
+            "--title",
+            "alive",
+            "--run",
+            "--trusted",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let task_id = json_stdout(&output)["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Without /proc (macOS) a runner is only visible through the pid the
+    // supervisor records, so wait for that instead of assuming a delay.
+    let mut show = Value::Null;
+    for _ in 0..100 {
+        let output = bin(&path)
+            .args(["task", "show", &task_id, "--json"])
+            .output()
+            .unwrap();
+        show = json_stdout(&output);
+        if show["task"]["alive"] == true {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(show["task"]["state"], "dispatched");
+    assert_eq!(show["task"]["alive"], true, "task show: {show}");
+    assert_eq!(show["task"]["runner_alive"], true);
+
+    // Every view must agree that the runner is alive; a coordinator decides
+    // what to do with an overdue task from these fields.
+    let output = bin(&path)
+        .args(["task", "list", "--active", "--json"])
+        .output()
+        .unwrap();
+    let list = json_stdout(&output);
+    let row = list["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["id"] == task_id)
+        .unwrap();
+    assert_eq!(row["alive"], true, "task list: {row}");
+    assert_eq!(row["runner_alive"], true);
+
+    let dispatch_id = show["task"]["dispatch"]["id"].as_str().unwrap();
+    let output = bin(&path)
+        .args(["runner", "list", "--json"])
+        .output()
+        .unwrap();
+    let runners = json_stdout(&output);
+    let row = runners["runners"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|runner| runner["dispatch_id"] == dispatch_id)
+        .unwrap();
+    assert_eq!(row["alive"], true, "runner list: {row}");
+
+    let output = bin(&path).args(["status", "--json"]).output().unwrap();
+    assert_eq!(json_stdout(&output)["dispatched_without_process"], 0);
+
+    let output = bin(&path)
+        .args(["task", "cancel", &task_id, "--agent", "coord", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+}
+
+#[test]
 fn runner_kill_stops_all_live_runners() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -2459,6 +3463,16 @@ fn task_create_enforces_per_agent_runner_limit() {
         .output()
         .unwrap();
     assert!(output.status.success());
+}
+
+/// A runner that exits at once without reading stdin. `/bin/true` does not
+/// exist on macOS, so take whichever `true` is there.
+fn true_bin() -> PathBuf {
+    ["/bin/true", "/usr/bin/true"]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|path| path.is_file())
+        .expect("neither /bin/true nor /usr/bin/true exists")
 }
 
 fn write_stub(dir: &TempDir, name: &str, script: &str) -> PathBuf {
@@ -3255,14 +4269,33 @@ fn live_watch_prints_waiting_hint_to_stderr() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(200));
-    child.kill().unwrap();
-    let output = child.wait_with_output().unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("watching for new messages after seq 0"),
-        "stderr={stderr}"
-    );
+    // The hint is the child's first output. Wait for it instead of guessing a
+    // delay: the first exec of the binary in a test process has been seen to
+    // take a few hundred milliseconds on macOS, longer than any fixed sleep.
+    let stderr = child.stderr.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader};
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut lines = Vec::new();
+    let mut found = false;
+    while !found {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let Ok(line) = rx.recv_timeout(remaining) else {
+            break;
+        };
+        found = line.contains("watching for new messages after seq 0");
+        lines.push(line);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(found, "no waiting hint on stderr within 10s; got {lines:?}");
 }
 
 #[test]
@@ -3597,7 +4630,7 @@ fn task_await_require_started_accepts_started_and_terminal_tasks() {
     let canceled_id = create("canceled while queued");
 
     let run = bin(&path)
-        .env("BUS_OPENCODE_BIN", "/bin/true")
+        .env("BUS_OPENCODE_BIN", true_bin())
         .args([
             "task",
             "run",

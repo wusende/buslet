@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use ulid::Ulid;
 
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 8;
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
 pub const MAX_META_BYTES: usize = 8 * 1024;
 pub const MAX_ATTEMPTS: i64 = 5;
@@ -24,7 +24,7 @@ pub const MAX_LIMIT: u32 = 1000;
 pub const MAX_WAIT_SECS: u64 = 60;
 pub const MAX_PRIORITY: i64 = 100;
 
-const MSG_COLS: &str = "seq,id,created_at,from_agent,to_agent,thread_id,task_id,reply_to,kind,priority,body,meta,state,claimed_by,claimed_at,lease_until,acked_at,attempts,next_attempt_at,expires_at,dedupe_key,note";
+const MSG_COLS: &str = "seq,id,created_at,from_agent,to_agent,thread_id,task_id,reply_to,kind,priority,body,meta,state,claimed_by,claimed_at,lease_until,acked_at,attempts,next_attempt_at,expires_at,dedupe_key,note,execution_id";
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS messages (
@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS messages (
   to_agent TEXT NOT NULL,
   thread_id TEXT,
   task_id TEXT,
+  execution_id TEXT,
   reply_to TEXT,
   kind TEXT NOT NULL DEFAULT 'message',
   priority INTEGER NOT NULL DEFAULT 0 CHECK (priority BETWEEN -100 AND 100),
@@ -85,6 +86,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   state TEXT NOT NULL CHECK (state IN ('ready','dispatched','completed','failed','blocked','canceled')),
   result TEXT,
   thread_id TEXT,
+  execution_id TEXT,
   priority INTEGER NOT NULL DEFAULT 0 CHECK (priority BETWEEN -100 AND 100),
   due_at INTEGER,
   dedupe_key TEXT,
@@ -135,6 +137,18 @@ CREATE INDEX IF NOT EXISTS idx_dispatches_task
   ON dispatches(task_id, created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_dispatches_active
   ON dispatches(task_id) WHERE state='dispatched';
+
+CREATE TABLE IF NOT EXISTS executions (
+  id TEXT PRIMARY KEY,
+  created_at INTEGER NOT NULL,
+  created_by TEXT NOT NULL,
+  title TEXT NOT NULL,
+  note TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_execution
+  ON tasks(execution_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_messages_execution
+  ON messages(execution_id, seq);
 "#;
 
 const MIGRATION_1_2: &str = r#"
@@ -236,6 +250,31 @@ ALTER TABLE tasks ADD COLUMN hard_timeout_secs INTEGER;
 ALTER TABLE dispatches ADD COLUMN hard_timeout_secs INTEGER;
 "#;
 
+const MIGRATION_7_8: &str = r#"
+CREATE TABLE IF NOT EXISTS executions (
+  id TEXT PRIMARY KEY,
+  created_at INTEGER NOT NULL,
+  created_by TEXT NOT NULL,
+  title TEXT NOT NULL,
+  note TEXT
+);
+ALTER TABLE tasks ADD COLUMN execution_id TEXT;
+ALTER TABLE messages ADD COLUMN execution_id TEXT;
+"#;
+
+/// `MIGRATIONS[n]` takes a database from schema version `n + 1` to `n + 2`.
+/// The length is tied to `SCHEMA_VERSION`, so a new version cannot be declared
+/// without its migration.
+const MIGRATIONS: [&str; (SCHEMA_VERSION - 1) as usize] = [
+    MIGRATION_1_2,
+    MIGRATION_2_3,
+    MIGRATION_3_4,
+    MIGRATION_4_5,
+    MIGRATION_5_6,
+    MIGRATION_6_7,
+    MIGRATION_7_8,
+];
+
 const ENSURE_INDEXES: &str = r#"
 CREATE INDEX IF NOT EXISTS idx_messages_inbox
   ON messages(to_agent, state, priority DESC, seq);
@@ -262,6 +301,10 @@ CREATE INDEX IF NOT EXISTS idx_dispatches_task
 CREATE UNIQUE INDEX IF NOT EXISTS idx_dispatches_active
   ON dispatches(task_id) WHERE state='dispatched';
 CREATE INDEX IF NOT EXISTS idx_groups_agent ON groups(agent);
+CREATE INDEX IF NOT EXISTS idx_tasks_execution
+  ON tasks(execution_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_messages_execution
+  ON messages(execution_id, seq);
 "#;
 
 #[derive(Debug, Error)]
@@ -567,6 +610,8 @@ pub struct Message {
     pub expires_at: Option<i64>,
     pub dedupe_key: Option<String>,
     pub note: Option<String>,
+    #[serde(default)]
+    pub execution_id: Option<String>,
 }
 
 impl Message {
@@ -594,12 +639,13 @@ impl Message {
             expires_at: row.get(19)?,
             dedupe_key: row.get(20)?,
             note: row.get(21)?,
+            execution_id: row.get(22)?,
         })
     }
 }
 
-const TASK_COLS: &str = "id,created_at,updated_at,created_by,owner,title,spec,meta,state,result,thread_id,priority,due_at,dedupe_key,model,runner,cwd,lease_secs,timeout_secs,timeout_grace_secs,hard_timeout_secs,last_run_reason,last_error";
-const TASK_COL_COUNT: usize = 23;
+const TASK_COLS: &str = "id,created_at,updated_at,created_by,owner,title,spec,meta,state,result,thread_id,priority,due_at,dedupe_key,model,runner,cwd,lease_secs,timeout_secs,timeout_grace_secs,hard_timeout_secs,last_run_reason,last_error,execution_id";
+const TASK_COL_COUNT: usize = 24;
 const DISPATCH_COLS: &str = "id,task_id,agent,state,created_at,lease_until,finished_at,result,note,runner,runner_pid,runner_pgid,timeout_secs,timeout_grace_secs,hard_timeout_secs,log_path";
 
 impl Task {
@@ -628,6 +674,7 @@ impl Task {
             hard_timeout_secs: row.get(20)?,
             last_run_reason: row.get(21)?,
             last_error: row.get(22)?,
+            execution_id: row.get(23)?,
         })
     }
 }
@@ -679,6 +726,7 @@ pub struct MessageView {
     pub expires_at: Option<String>,
     pub dedupe_key: Option<String>,
     pub note: Option<String>,
+    pub execution_id: Option<String>,
     pub trust: &'static str,
 }
 
@@ -707,6 +755,7 @@ impl From<&Message> for MessageView {
             expires_at: format_opt_time(m.expires_at),
             dedupe_key: m.dedupe_key.clone(),
             note: m.note.clone(),
+            execution_id: m.execution_id.clone(),
             trust: "untrusted",
         }
     }
@@ -765,8 +814,24 @@ pub struct GcResult {
     pub acked_deleted: u64,
     pub dead_deleted: u64,
     pub pending_deleted: u64,
+    pub tasks_deleted: u64,
+    pub logs_deleted: u64,
     pub dry_run: bool,
     pub vacuumed: bool,
+}
+
+/// What `gc` may delete. A day value of 0 leaves that kind of data alone.
+#[derive(Debug, Clone, Default)]
+pub struct GcOptions {
+    pub older_than_days: u64,
+    pub pending_older_than_days: u64,
+    /// Finished tasks (with their dispatches) whose last update is older than
+    /// this. Deleting a task frees its `--dedupe-key` for reuse.
+    pub tasks_older_than_days: u64,
+    /// Runner logs of finished or deleted tasks, by file modification time.
+    pub logs_older_than_days: u64,
+    pub dry_run: bool,
+    pub vacuum: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -813,6 +878,8 @@ pub struct Task {
     pub last_run_reason: Option<String>,
     #[serde(default)]
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub execution_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
@@ -911,6 +978,7 @@ pub struct TaskView {
     pub hard_timeout_secs: Option<i64>,
     pub last_run_reason: Option<String>,
     pub last_error: Option<String>,
+    pub execution_id: Option<String>,
     pub dispatch: Option<DispatchView>,
 }
 
@@ -944,6 +1012,7 @@ impl TaskView {
             hard_timeout_secs: task.hard_timeout_secs,
             last_run_reason: task.last_run_reason.clone(),
             last_error: task.last_error.clone(),
+            execution_id: task.execution_id.clone(),
             dispatch: dispatch.map(DispatchView::from),
         }
     }
@@ -1021,6 +1090,93 @@ pub struct Group {
     pub created_at: i64,
 }
 
+/// An execution: one batch of tasks and messages, typically a single fan-out.
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct Execution {
+    pub id: String,
+    pub created_at: i64,
+    pub created_by: String,
+    pub title: String,
+    pub note: Option<String>,
+}
+
+impl Execution {
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Execution {
+            id: row.get(0)?,
+            created_at: row.get(1)?,
+            created_by: row.get(2)?,
+            title: row.get(3)?,
+            note: row.get(4)?,
+        })
+    }
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct ExecutionView {
+    pub id: String,
+    pub created_at: String,
+    pub created_by: String,
+    pub title: String,
+    pub note: Option<String>,
+}
+
+impl From<&Execution> for ExecutionView {
+    fn from(e: &Execution) -> Self {
+        ExecutionView {
+            id: e.id.clone(),
+            created_at: format_time(e.created_at),
+            created_by: e.created_by.clone(),
+            title: e.title.clone(),
+            note: e.note.clone(),
+        }
+    }
+}
+
+/// Task counts of a batch, by state, with the activity time of the newest of
+/// them. `agent_count` counts owners of its tasks and recipients of its
+/// messages; an agent that only sent messages is not part of the batch, and
+/// neither is the one that opened it unless it has tasks in it.
+#[derive(Debug, Serialize)]
+pub struct ExecutionRow {
+    pub execution: ExecutionView,
+    pub tasks: BTreeMap<String, i64>,
+    pub message_count: i64,
+    pub agent_count: i64,
+    /// True once no task is waiting to be claimed or running.
+    pub finished: bool,
+    pub last_activity_at: Option<String>,
+}
+
+/// One agent's share of a batch.
+#[derive(Debug, Serialize)]
+pub struct ExecutionAgent {
+    pub agent: String,
+    /// `running` while one of its tasks is dispatched, else `queued`, `failed`
+    /// or `done`; `idle` when it only received messages. The CLI turns
+    /// `running` into `overdue` or `lost` once it knows whether the runner is
+    /// alive and past its soft deadline.
+    pub status: String,
+    /// Its tasks by state.
+    pub tasks: BTreeMap<String, i64>,
+    /// The task it is on, or the most recent one.
+    pub task: Option<TaskView>,
+    /// The latest message to or from it in this batch.
+    pub last_message: Option<MessageView>,
+    pub last_activity_at: Option<String>,
+}
+
+/// A batch and everything needed to tell how far along each of its agents is.
+#[derive(Debug, Serialize)]
+pub struct ExecutionSummary {
+    pub execution: ExecutionView,
+    pub tasks: BTreeMap<String, i64>,
+    pub message_count: i64,
+    pub finished: bool,
+    pub last_activity_at: Option<String>,
+    pub agents: Vec<ExecutionAgent>,
+}
+
 #[derive(Debug, Serialize, serde::Deserialize)]
 pub struct ExportData {
     pub schema_version: i64,
@@ -1028,6 +1184,9 @@ pub struct ExportData {
     pub tasks: Vec<Task>,
     pub dispatches: Vec<Dispatch>,
     pub groups: Vec<Group>,
+    /// Absent from exports made before schema v8.
+    #[serde(default)]
+    pub executions: Vec<Execution>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1036,6 +1195,7 @@ pub struct ImportResult {
     pub tasks: usize,
     pub dispatches: usize,
     pub groups: usize,
+    pub executions: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1050,6 +1210,8 @@ pub struct TaskCreateReq {
     pub due_in: Option<u64>,
     pub dedupe_key: Option<String>,
     pub model: Option<String>,
+    /// Batch this task belongs to; must be an existing execution.
+    pub execution_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1067,6 +1229,8 @@ pub struct TaskListFilter {
     pub agent: Option<String>,
     /// Allowed task states; empty matches any state.
     pub states: Vec<String>,
+    /// Only tasks of this execution.
+    pub execution_id: Option<String>,
     /// Only tasks created at or after this time (epoch milliseconds).
     pub created_after: Option<i64>,
     pub limit: u32,
@@ -1133,6 +1297,8 @@ pub struct SendReq {
     pub meta: Option<String>,
     pub dedupe_key: Option<String>,
     pub expires_in: Option<u64>,
+    /// Batch this message belongs to; must be an existing execution.
+    pub execution_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1161,6 +1327,8 @@ pub struct LogFilter {
     pub from: Option<String>,
     pub to: Option<String>,
     pub state: Option<String>,
+    /// Only messages of this execution.
+    pub execution_id: Option<String>,
     pub limit: u32,
 }
 
@@ -1350,6 +1518,113 @@ fn validate_task_state(state: &str) -> Result<String, BusError> {
     }
 }
 
+/// States in which a task is neither queued nor running. Only an explicit
+/// `task retry` moves a finished task on again.
+pub fn task_is_terminal(state: &str) -> bool {
+    matches!(state, "completed" | "failed" | "blocked" | "canceled")
+}
+
+fn is_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_file())
+        .unwrap_or(false)
+}
+
+const TASK_STATES: [&str; 6] = [
+    "ready",
+    "dispatched",
+    "completed",
+    "failed",
+    "blocked",
+    "canceled",
+];
+
+/// Task counts by state, with every state present.
+fn task_state_counts() -> BTreeMap<String, i64> {
+    TASK_STATES
+        .iter()
+        .map(|state| (state.to_string(), 0))
+        .collect()
+}
+
+fn parse_time_ms(value: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|time| time.timestamp_millis())
+}
+
+/// `--execution` must name a batch that exists, so a mistyped id fails here
+/// instead of filing the row under a batch nobody can list.
+fn require_execution(conn: &Connection, id: &str) -> Result<(), BusError> {
+    let exists: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM executions WHERE id=?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .map_err(map_db_error)?;
+    if exists == 0 {
+        return Err(BusError::NotFound(id.to_string()));
+    }
+    Ok(())
+}
+
+/// Aggregate figures of one batch, shared by listing and overview.
+#[derive(Debug, Default)]
+struct ExecutionStats {
+    tasks: BTreeMap<String, i64>,
+    message_count: i64,
+    agent_count: i64,
+    last_activity_at: Option<i64>,
+}
+
+impl ExecutionStats {
+    /// True once the batch has tasks and none is waiting or running.
+    fn is_finished(&self) -> bool {
+        let open = self.tasks.get("ready").copied().unwrap_or(0)
+            + self.tasks.get("dispatched").copied().unwrap_or(0);
+        open == 0 && self.tasks.values().sum::<i64>() > 0
+    }
+}
+
+/// One word for an agent's tasks. `running` means a dispatch is live as far as
+/// the database can tell; the CLI refines it with process liveness.
+fn agent_status(tasks: &BTreeMap<String, i64>) -> &'static str {
+    let count = |state: &str| tasks.get(state).copied().unwrap_or(0);
+    if count("dispatched") > 0 {
+        "running"
+    } else if count("failed") + count("blocked") + count("canceled") > 0 {
+        "failed"
+    } else if count("ready") > 0 {
+        "queued"
+    } else if count("completed") > 0 {
+        "done"
+    } else {
+        "idle"
+    }
+}
+
+fn bump_activity(activity: &mut BTreeMap<String, i64>, name: &str, at: i64) {
+    let slot = activity.entry(name.to_string()).or_insert(at);
+    *slot = (*slot).max(at);
+}
+
+fn execution_agent<'a>(
+    agents: &'a mut BTreeMap<String, ExecutionAgent>,
+    name: &str,
+) -> &'a mut ExecutionAgent {
+    agents
+        .entry(name.to_string())
+        .or_insert_with(|| ExecutionAgent {
+            agent: name.to_string(),
+            status: "idle".into(),
+            tasks: task_state_counts(),
+            task: None,
+            last_message: None,
+            last_activity_at: None,
+        })
+}
+
 fn validate_lease(lease: u64) -> Result<u64, BusError> {
     if !(10..=MAX_LEASE_SECS).contains(&lease) {
         return Err(BusError::Invalid(format!(
@@ -1460,6 +1735,12 @@ impl Store {
         &self.path
     }
 
+    /// Directory of the runner logs: `logs/` next to the database.
+    pub fn logs_dir(&self) -> PathBuf {
+        let db = fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
+        db.parent().unwrap_or_else(|| Path::new(".")).join("logs")
+    }
+
     fn connect(&self) -> Result<Connection, BusError> {
         let conn = Connection::open(&self.path).map_err(map_db_error)?;
         // busy_timeout must be set before any locking pragma/transaction.
@@ -1504,7 +1785,8 @@ impl Store {
         Ok(conn)
     }
 
-    /// Create the database/schema if absent, or migrate v1 to v2. Idempotent.
+    /// Create the database/schema if absent, or migrate it to the current
+    /// version. Idempotent.
     pub fn init(&self) -> Result<InitOutcome, BusError> {
         ensure_parent(&self.path)?;
         check_not_symlink(&self.path)?;
@@ -1536,88 +1818,30 @@ impl Store {
             tx.execute_batch(SCHEMA)?;
             tx.execute_batch(&set_version)?;
             (true, false)
-        } else if version == 1 {
-            if !has_messages_table(&tx)? {
-                return Err(BusError::NotBusDb);
-            }
-            tx.execute_batch(MIGRATION_1_2)
-                .map_err(|e| map_migration_error(e, "v1->v2"))?;
-            tx.execute_batch(MIGRATION_2_3)
-                .map_err(|e| map_migration_error(e, "v2->v3"))?;
-            tx.execute_batch(MIGRATION_3_4)
-                .map_err(|e| map_migration_error(e, "v3->v4"))?;
-            tx.execute_batch(MIGRATION_4_5)
-                .map_err(|e| map_migration_error(e, "v4->v5"))?;
-            tx.execute_batch(MIGRATION_5_6)
-                .map_err(|e| map_migration_error(e, "v5->v6"))?;
-            tx.execute_batch(MIGRATION_6_7)
-                .map_err(|e| map_migration_error(e, "v6->v7"))?;
-            tx.execute_batch(&set_version)?;
-            (false, true)
-        } else if version == 2 {
-            tx.execute_batch(MIGRATION_2_3)
-                .map_err(|e| map_migration_error(e, "v2->v3"))?;
-            tx.execute_batch(MIGRATION_3_4)
-                .map_err(|e| map_migration_error(e, "v3->v4"))?;
-            tx.execute_batch(MIGRATION_4_5)
-                .map_err(|e| map_migration_error(e, "v4->v5"))?;
-            tx.execute_batch(MIGRATION_5_6)
-                .map_err(|e| map_migration_error(e, "v5->v6"))?;
-            tx.execute_batch(MIGRATION_6_7)
-                .map_err(|e| map_migration_error(e, "v6->v7"))?;
-            tx.execute_batch(&set_version)?;
-            (false, true)
-        } else if version == 3 {
-            if !has_core_tables(&tx)? {
-                return Err(BusError::NotBusDb);
-            }
-            tx.execute_batch(MIGRATION_3_4)
-                .map_err(|e| map_migration_error(e, "v3->v4"))?;
-            tx.execute_batch(MIGRATION_4_5)
-                .map_err(|e| map_migration_error(e, "v4->v5"))?;
-            tx.execute_batch(MIGRATION_5_6)
-                .map_err(|e| map_migration_error(e, "v5->v6"))?;
-            tx.execute_batch(MIGRATION_6_7)
-                .map_err(|e| map_migration_error(e, "v6->v7"))?;
-            tx.execute_batch(&set_version)?;
-            (false, true)
-        } else if version == 4 {
-            if !has_core_tables(&tx)? {
-                return Err(BusError::NotBusDb);
-            }
-            tx.execute_batch(MIGRATION_4_5)
-                .map_err(|e| map_migration_error(e, "v4->v5"))?;
-            tx.execute_batch(MIGRATION_5_6)
-                .map_err(|e| map_migration_error(e, "v5->v6"))?;
-            tx.execute_batch(MIGRATION_6_7)
-                .map_err(|e| map_migration_error(e, "v6->v7"))?;
-            tx.execute_batch(&set_version)?;
-            (false, true)
-        } else if version == 5 {
-            if !has_core_tables(&tx)? {
-                return Err(BusError::NotBusDb);
-            }
-            tx.execute_batch(MIGRATION_5_6)
-                .map_err(|e| map_migration_error(e, "v5->v6"))?;
-            tx.execute_batch(MIGRATION_6_7)
-                .map_err(|e| map_migration_error(e, "v6->v7"))?;
-            tx.execute_batch(&set_version)?;
-            (false, true)
-        } else if version == 6 {
-            if !has_core_tables(&tx)? {
-                return Err(BusError::NotBusDb);
-            }
-            tx.execute_batch(MIGRATION_6_7)
-                .map_err(|e| map_migration_error(e, "v6->v7"))?;
-            tx.execute_batch(&set_version)?;
-            (false, true)
         } else if version == SCHEMA_VERSION {
             if !has_core_tables(&tx)? {
                 return Err(BusError::NotBusDb);
             }
             (false, false)
-        } else {
+        } else if version > SCHEMA_VERSION {
             return Err(BusError::SchemaTooNew(version));
+        } else {
+            // v1 and v2 predate the task tables; from v3 on the core tables exist.
+            let bus_db = if version < 3 {
+                has_messages_table(&tx)?
+            } else {
+                has_core_tables(&tx)?
+            };
+            if !bus_db {
+                return Err(BusError::NotBusDb);
+            }
+            for (index, migration) in MIGRATIONS.iter().enumerate().skip(version as usize - 1) {
+                let stage = format!("v{}->v{}", index + 1, index + 2);
+                tx.execute_batch(migration)
+                    .map_err(|e| map_migration_error(e, &stage))?;
+            }
+            tx.execute_batch(&set_version)?;
+            (false, true)
         };
         // Repair indexes for databases created before a migration fix.
         tx.execute_batch(ENSURE_INDEXES)
@@ -1700,21 +1924,26 @@ impl Store {
         let task_id = normalize_ulid(req.task_id.as_deref())?;
         let dedupe_key = validate_dedupe_key(req.dedupe_key.as_deref())?;
         let expires_at = validate_expires(req.expires_in)?;
+        let mut execution_id = normalize_ulid(req.execution_id.as_deref())?;
 
         let mut conn = self.open_existing()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let recipients = Self::resolve_recipients(&tx, &from, &req.to)?;
         if let Some(task_id) = &task_id {
-            let exists: i64 = tx
+            let task: Option<Option<String>> = tx
                 .query_row(
-                    "SELECT COUNT(*) FROM tasks WHERE id=?1",
+                    "SELECT execution_id FROM tasks WHERE id=?1",
                     params![task_id],
                     |row| row.get(0),
                 )
+                .optional()
                 .map_err(map_db_error)?;
-            if exists == 0 {
-                return Err(BusError::NotFound(task_id.clone()));
-            }
+            // A message about a task belongs to the task's batch.
+            execution_id =
+                execution_id.or(task.ok_or_else(|| BusError::NotFound(task_id.clone()))?);
+        }
+        if let Some(id) = &execution_id {
+            require_execution(&tx, id)?;
         }
         let warning = if req.to == "@all" {
             Some(
@@ -1744,8 +1973,8 @@ impl Store {
             let id = Ulid::generate().to_string();
             let result = tx.execute(
                 "INSERT INTO messages
-                 (id,created_at,from_agent,to_agent,thread_id,task_id,kind,priority,body,meta,dedupe_key,state,attempts,expires_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'pending',0,?12)",
+                 (id,created_at,from_agent,to_agent,thread_id,task_id,kind,priority,body,meta,dedupe_key,state,attempts,expires_at,execution_id)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'pending',0,?12,?13)",
                 params![
                     id,
                     now,
@@ -1758,7 +1987,8 @@ impl Store {
                     req.body,
                     meta,
                     dedupe_key,
-                    expires_at
+                    expires_at,
+                    execution_id
                 ],
             );
             match result {
@@ -1830,8 +2060,8 @@ impl Store {
         let now = now_ms();
         let result = tx.execute(
             "INSERT INTO messages
-             (id,created_at,from_agent,to_agent,thread_id,task_id,reply_to,kind,priority,body,state,attempts)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,'reply',0,?8,'pending',0)",
+             (id,created_at,from_agent,to_agent,thread_id,task_id,reply_to,kind,priority,body,state,attempts,execution_id)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,'reply',0,?8,'pending',0,?9)",
             params![
                 id,
                 now,
@@ -1840,7 +2070,8 @@ impl Store {
                 thread_id,
                 parent.task_id,
                 parent.id,
-                req.body
+                req.body,
+                parent.execution_id
             ],
         );
         match result {
@@ -2408,6 +2639,10 @@ impl Store {
             sql.push_str(" AND state=?");
             values.push(Value::Text(state));
         }
+        if let Some(execution) = normalize_ulid(filter.execution_id.as_deref())? {
+            sql.push_str(" AND execution_id=?");
+            values.push(Value::Text(execution));
+        }
         sql.push_str(" ORDER BY seq DESC LIMIT ?");
         values.push(Value::Integer(limit as i64));
 
@@ -2529,13 +2764,34 @@ impl Store {
         dry_run: bool,
         vacuum: bool,
     ) -> Result<GcResult, BusError> {
-        if older_than_days > 36_500 || pending_older_than_days > 36_500 {
-            return Err(BusError::Invalid("gc day values must be <= 36500".into()));
+        self.gc_with_options(&GcOptions {
+            older_than_days,
+            pending_older_than_days,
+            dry_run,
+            vacuum,
+            ..Default::default()
+        })
+    }
+
+    /// Ages out messages always, finished tasks and runner logs only when
+    /// `options` asks for it. `dry_run` counts and changes nothing.
+    pub fn gc_with_options(&self, options: &GcOptions) -> Result<GcResult, BusError> {
+        const DAY_MS: i64 = 86_400_000;
+        for (name, days) in [
+            ("older-than-days", options.older_than_days),
+            ("pending-older-than-days", options.pending_older_than_days),
+            ("tasks-older-than-days", options.tasks_older_than_days),
+            ("logs-older-than-days", options.logs_older_than_days),
+        ] {
+            if days > 36_500 {
+                return Err(BusError::Invalid(format!("{name} must be <= 36500")));
+            }
         }
+        let (dry_run, vacuum) = (options.dry_run, options.vacuum);
         let mut conn = self.open_existing()?;
         let now = now_ms();
-        let cutoff = now - older_than_days as i64 * 86_400_000;
-        let pending_cutoff = now - pending_older_than_days as i64 * 86_400_000;
+        let cutoff = now - options.older_than_days as i64 * DAY_MS;
+        let pending_cutoff = now - options.pending_older_than_days as i64 * DAY_MS;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let acked: i64 = tx
             .query_row(
@@ -2551,7 +2807,7 @@ impl Store {
                 |row| row.get(0),
             )
             .map_err(map_db_error)?;
-        let pending: i64 = if pending_older_than_days == 0 {
+        let pending: i64 = if options.pending_older_than_days == 0 {
             0
         } else {
             tx.query_row(
@@ -2570,11 +2826,39 @@ impl Store {
                 "DELETE FROM messages WHERE state='dead' AND COALESCE(acked_at, claimed_at, created_at) < ?1",
                 params![cutoff],
             )?;
-            if pending_older_than_days > 0 {
+            if options.pending_older_than_days > 0 {
                 tx.execute(
                     "DELETE FROM messages WHERE state='pending' AND created_at < ?1",
                     params![pending_cutoff],
                 )?;
+            }
+        }
+
+        // Finished tasks go with their dispatches (ON DELETE CASCADE). Messages
+        // that point at them keep their task_id and age out on their own.
+        let stale_tasks: Vec<String> = if options.tasks_older_than_days == 0 {
+            Vec::new()
+        } else {
+            let task_cutoff = now - options.tasks_older_than_days as i64 * DAY_MS;
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id FROM tasks
+                     WHERE state IN ('completed','failed','blocked','canceled')
+                       AND updated_at < ?1",
+                )
+                .map_err(map_db_error)?;
+            let rows = stmt
+                .query_map(params![task_cutoff], |row| row.get::<_, String>(0))
+                .map_err(map_db_error)?;
+            let mut ids = Vec::new();
+            for row in rows {
+                ids.push(row.map_err(map_db_error)?);
+            }
+            ids
+        };
+        if !dry_run {
+            for id in &stale_tasks {
+                tx.execute("DELETE FROM tasks WHERE id=?1", params![id])?;
             }
         }
         tx.commit()?;
@@ -2584,13 +2868,91 @@ impl Store {
             conn.execute_batch("VACUUM;")?;
             vacuumed = true;
         }
+
+        // Runner logs: everything of a task that was just deleted, plus old logs
+        // whose task is finished or gone. A task that is still queued or running
+        // keeps its log, however long the runner has been silent.
+        let mut doomed: Vec<PathBuf> = Vec::new();
+        if options.tasks_older_than_days > 0 || options.logs_older_than_days > 0 {
+            let logs_dir = self.logs_dir();
+            for id in &stale_tasks {
+                let path = logs_dir.join(format!("{id}.log"));
+                if is_regular_file(&path) {
+                    doomed.push(path);
+                }
+            }
+            if options.logs_older_than_days > 0 {
+                let log_cutoff = now - options.logs_older_than_days as i64 * DAY_MS;
+                doomed.extend(self.stale_runner_logs(&conn, &logs_dir, log_cutoff)?);
+            }
+        }
+        let mut logs_deleted = doomed.len() as u64;
+        if !dry_run {
+            logs_deleted = doomed
+                .iter()
+                .filter(|path| fs::remove_file(path).is_ok())
+                .count() as u64;
+        }
         Ok(GcResult {
             acked_deleted: acked as u64,
             dead_deleted: dead as u64,
             pending_deleted: pending as u64,
+            tasks_deleted: stale_tasks.len() as u64,
+            logs_deleted,
             dry_run,
             vacuumed,
         })
+    }
+
+    /// Runner logs older than `cutoff_ms` (epoch milliseconds) whose task is
+    /// finished or no longer exists. Only regular files named `<task ULID>.log`
+    /// are considered, so nothing else kept in the directory is touched.
+    fn stale_runner_logs(
+        &self,
+        conn: &Connection,
+        dir: &Path,
+        cutoff_ms: i64,
+    ) -> Result<Vec<PathBuf>, BusError> {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            // `DirEntry::file_type` does not follow symlinks.
+            let is_task_log = entry.file_type().is_ok_and(|kind| kind.is_file())
+                && path.extension().and_then(|ext| ext.to_str()) == Some("log")
+                && validate_ulid(stem).is_ok();
+            if !is_task_log {
+                continue;
+            }
+            let Some(modified_ms) = fs::symlink_metadata(&path)
+                .ok()
+                .and_then(|meta| meta.modified().ok())
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map(|since| since.as_millis() as i64)
+            else {
+                continue;
+            };
+            if modified_ms >= cutoff_ms {
+                continue;
+            }
+            let state: Option<String> = conn
+                .query_row(
+                    "SELECT state FROM tasks WHERE id=?1",
+                    params![stem],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(map_db_error)?;
+            if state.as_deref().is_none_or(task_is_terminal) {
+                out.push(path);
+            }
+        }
+        Ok(out)
     }
 
     pub fn task_create(&self, req: &TaskCreateReq) -> Result<TaskCreateOutcome, BusError> {
@@ -2622,6 +2984,7 @@ impl Store {
         let due_at = req.due_in.map(|secs| now_ms() + secs as i64 * 1000);
         let dedupe_key = validate_dedupe_key(req.dedupe_key.as_deref())?;
         let model = validate_model(req.model.as_deref())?;
+        let execution_id = normalize_ulid(req.execution_id.as_deref())?;
         let runner = config
             .runner
             .as_deref()
@@ -2694,12 +3057,15 @@ impl Store {
         }
         let mut conn = self.open_existing()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(id) = &execution_id {
+            require_execution(&tx, id)?;
+        }
         let id = Ulid::generate().to_string();
         let now = now_ms();
         let result = tx.execute(
             "INSERT INTO tasks
-             (id,created_at,updated_at,created_by,owner,title,spec,meta,state,thread_id,priority,due_at,dedupe_key,model,runner,cwd,lease_secs,timeout_secs,timeout_grace_secs,hard_timeout_secs)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'ready',?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+             (id,created_at,updated_at,created_by,owner,title,spec,meta,state,thread_id,priority,due_at,dedupe_key,model,runner,cwd,lease_secs,timeout_secs,timeout_grace_secs,hard_timeout_secs,execution_id)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'ready',?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
             params![
                 id,
                 now,
@@ -2719,7 +3085,8 @@ impl Store {
                 lease_secs,
                 timeout_secs,
                 timeout_grace_secs,
-                hard_timeout_secs
+                hard_timeout_secs,
+                execution_id
             ],
         );
         match result {
@@ -2748,6 +3115,7 @@ impl Store {
                     hard_timeout_secs,
                     last_run_reason: None,
                     last_error: None,
+                    execution_id,
                 };
                 tx.commit()?;
                 Ok(TaskCreateOutcome {
@@ -2817,6 +3185,10 @@ impl Store {
         if let Some(created_after) = filter.created_after {
             where_sql.push_str(" AND t.created_at>=?");
             values.push(Value::Integer(created_after));
+        }
+        if let Some(execution) = normalize_ulid(filter.execution_id.as_deref())? {
+            where_sql.push_str(" AND t.execution_id=?");
+            values.push(Value::Text(execution));
         }
 
         let conn = self.open_existing()?;
@@ -4029,6 +4401,261 @@ impl Store {
         Ok(out)
     }
 
+    pub fn execution_create(
+        &self,
+        agent: &str,
+        title: &str,
+        note: Option<&str>,
+    ) -> Result<ExecutionView, BusError> {
+        let execution = Execution {
+            id: Ulid::generate().to_string(),
+            created_at: now_ms(),
+            created_by: validate_agent(agent)?,
+            title: validate_title(title)?,
+            note: validate_optional_text(note, "note", MAX_META_BYTES)?,
+        };
+        let mut conn = self.open_existing()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO executions (id,created_at,created_by,title,note) VALUES (?1,?2,?3,?4,?5)",
+            params![
+                execution.id,
+                execution.created_at,
+                execution.created_by,
+                execution.title,
+                execution.note
+            ],
+        )?;
+        tx.commit()?;
+        Ok(ExecutionView::from(&execution))
+    }
+
+    fn execution(conn: &Connection, id: &str) -> Result<Option<Execution>, BusError> {
+        Ok(conn
+            .query_row(
+                "SELECT id,created_at,created_by,title,note FROM executions WHERE id=?1",
+                params![id],
+                Execution::from_row,
+            )
+            .optional()?)
+    }
+
+    /// The most recently created execution.
+    pub fn latest_execution(&self) -> Result<Option<ExecutionView>, BusError> {
+        let conn = self.open_existing()?;
+        let latest: Option<Execution> = conn
+            .query_row(
+                "SELECT id,created_at,created_by,title,note FROM executions
+                 ORDER BY created_at DESC, id DESC LIMIT 1",
+                [],
+                Execution::from_row,
+            )
+            .optional()?;
+        Ok(latest.as_ref().map(ExecutionView::from))
+    }
+
+    /// Recent executions, newest first.
+    pub fn execution_list(&self, limit: u32) -> Result<Vec<ExecutionRow>, BusError> {
+        let limit = validate_limit(limit)?;
+        let conn = self.open_existing()?;
+        let executions: Vec<Execution> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id,created_at,created_by,title,note FROM executions
+                     ORDER BY created_at DESC, id DESC LIMIT ?1",
+                )
+                .map_err(map_db_error)?;
+            let rows = stmt
+                .query_map(params![limit], Execution::from_row)
+                .map_err(map_db_error)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(map_db_error)?);
+            }
+            out
+        };
+        let mut rows = Vec::new();
+        for execution in executions {
+            let stats = Self::execution_stats(&conn, &execution)?;
+            let finished = stats.is_finished();
+            rows.push(ExecutionRow {
+                execution: ExecutionView::from(&execution),
+                tasks: stats.tasks,
+                message_count: stats.message_count,
+                agent_count: stats.agent_count,
+                finished,
+                last_activity_at: stats.last_activity_at.map(format_time),
+            });
+        }
+        Ok(rows)
+    }
+
+    /// Tasks by state, message and agent counts, and the newest activity, all
+    /// from aggregate queries.
+    fn execution_stats(
+        conn: &Connection,
+        execution: &Execution,
+    ) -> Result<ExecutionStats, BusError> {
+        let id = execution.id.as_str();
+        let mut stats = ExecutionStats {
+            tasks: task_state_counts(),
+            ..Default::default()
+        };
+        {
+            let mut stmt = conn
+                .prepare("SELECT state, COUNT(*) FROM tasks WHERE execution_id=?1 GROUP BY state")
+                .map_err(map_db_error)?;
+            let rows = stmt
+                .query_map(params![id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })
+                .map_err(map_db_error)?;
+            for row in rows {
+                let (state, count) = row?;
+                *stats.tasks.entry(state).or_insert(0) += count;
+            }
+        }
+        let (message_count, message_at): (i64, Option<i64>) = conn
+            .query_row(
+                "SELECT COUNT(*), MAX(created_at) FROM messages WHERE execution_id=?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(map_db_error)?;
+        let task_at: Option<i64> = conn
+            .query_row(
+                "SELECT MAX(updated_at) FROM tasks WHERE execution_id=?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .map_err(map_db_error)?;
+        // A task belongs to its owner, or to whoever claimed it when unowned;
+        // a message adds its recipient. The agent that opened the batch is the
+        // one replies come back to, so it only counts through its own tasks.
+        stats.agent_count = conn
+            .query_row(
+                "SELECT COUNT(*) FROM (
+                   SELECT t.execution_id AS batch,
+                          COALESCE(t.owner, (
+                            SELECT d.agent FROM dispatches d
+                            WHERE d.task_id=t.id ORDER BY d.created_at DESC, d.id DESC LIMIT 1
+                          )) AS agent
+                     FROM tasks t WHERE t.execution_id=?1
+                   UNION
+                   SELECT m.execution_id, m.to_agent
+                     FROM messages m JOIN executions e ON e.id=m.execution_id
+                    WHERE m.execution_id=?1 AND m.to_agent <> e.created_by
+                 ) WHERE agent IS NOT NULL",
+                params![id],
+                |row| row.get(0),
+            )
+            .map_err(map_db_error)?;
+        stats.message_count = message_count;
+        stats.last_activity_at = [Some(execution.created_at), task_at, message_at]
+            .into_iter()
+            .flatten()
+            .max();
+        Ok(stats)
+    }
+
+    /// A batch with one line per agent: what its tasks are doing, the task it
+    /// is on, and the last message that involved it.
+    pub fn execution_summary(&self, id: &str) -> Result<ExecutionSummary, BusError> {
+        let id = validate_ulid(id)?;
+        let conn = self.open_existing()?;
+        let execution =
+            Self::execution(&conn, &id)?.ok_or_else(|| BusError::NotFound(id.clone()))?;
+        let stats = Self::execution_stats(&conn, &execution)?;
+        let tasks = self.task_list_page(&TaskListFilter {
+            execution_id: Some(id.clone()),
+            limit: MAX_LIMIT,
+            ..Default::default()
+        })?;
+        let messages = self.log(&LogFilter {
+            all: true,
+            execution_id: Some(id),
+            limit: MAX_LIMIT,
+            ..Default::default()
+        })?;
+
+        let mut agents: BTreeMap<String, ExecutionAgent> = BTreeMap::new();
+        let mut activity: BTreeMap<String, i64> = BTreeMap::new();
+        // A running task outranks a finished one, whatever its age.
+        let rank = |task: &TaskView| {
+            (
+                task.state == "dispatched",
+                parse_time_ms(&task.updated_at).unwrap_or(0),
+            )
+        };
+        for task in &tasks.tasks {
+            let Some(owner) = task
+                .owner
+                .clone()
+                .or_else(|| task.dispatch.as_ref().map(|d| d.agent.clone()))
+            else {
+                continue;
+            };
+            let entry = execution_agent(&mut agents, &owner);
+            *entry.tasks.entry(task.state.clone()).or_insert(0) += 1;
+            if entry
+                .task
+                .as_ref()
+                .is_none_or(|current| rank(task) > rank(current))
+            {
+                entry.task = Some(task.clone());
+            }
+            if let Some(updated) = parse_time_ms(&task.updated_at) {
+                bump_activity(&mut activity, &owner, updated);
+            }
+        }
+        // A recipient is part of the batch, unless it is the agent that opened
+        // it: that one is where the replies come back to.
+        for message in &messages {
+            if message.to_agent == execution.created_by {
+                continue;
+            }
+            let entry = execution_agent(&mut agents, &message.to_agent);
+            if entry.last_message.is_none() {
+                entry.last_message = Some(MessageView::from(message));
+            }
+            bump_activity(&mut activity, &message.to_agent, message.created_at);
+        }
+        // A sender only counts when the batch already involves it. Messages
+        // come newest first, so compare by time rather than trusting the order.
+        for message in &messages {
+            let Some(entry) = agents.get_mut(&message.from_agent) else {
+                continue;
+            };
+            let older = entry
+                .last_message
+                .as_ref()
+                .and_then(|last| parse_time_ms(&last.created_at))
+                .is_none_or(|at| message.created_at >= at);
+            if older {
+                entry.last_message = Some(MessageView::from(message));
+            }
+            bump_activity(&mut activity, &message.from_agent, message.created_at);
+        }
+        let agents = agents
+            .into_iter()
+            .map(|(name, mut entry)| {
+                entry.status = agent_status(&entry.tasks).to_string();
+                entry.last_activity_at = activity.get(&name).copied().map(format_time);
+                entry
+            })
+            .collect();
+
+        let finished = stats.is_finished();
+        Ok(ExecutionSummary {
+            execution: ExecutionView::from(&execution),
+            tasks: stats.tasks,
+            message_count: stats.message_count,
+            finished,
+            last_activity_at: stats.last_activity_at.map(format_time),
+            agents,
+        })
+    }
+
     fn take_reply(&self, reply_to: &str, agent: &str) -> Result<Option<Message>, BusError> {
         let mut conn = self.open_existing()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -4113,6 +4740,21 @@ impl Store {
     pub fn export(&self) -> Result<ExportData, BusError> {
         let mut conn = self.open_existing()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let mut executions = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id,created_at,created_by,title,note FROM executions
+                     ORDER BY created_at, id",
+                )
+                .map_err(map_db_error)?;
+            let rows = stmt
+                .query_map([], Execution::from_row)
+                .map_err(map_db_error)?;
+            for row in rows {
+                executions.push(row.map_err(map_db_error)?);
+            }
+        }
         let mut messages = Vec::new();
         {
             let mut stmt = tx
@@ -4176,6 +4818,7 @@ impl Store {
             tasks,
             dispatches,
             groups,
+            executions,
         })
     }
 
@@ -4193,7 +4836,8 @@ impl Store {
                 "SELECT (SELECT COUNT(*) FROM messages)
                       + (SELECT COUNT(*) FROM tasks)
                       + (SELECT COUNT(*) FROM dispatches)
-                      + (SELECT COUNT(*) FROM groups)",
+                      + (SELECT COUNT(*) FROM groups)
+                      + (SELECT COUNT(*) FROM executions)",
                 [],
                 |row| row.get(0),
             )
@@ -4203,14 +4847,27 @@ impl Store {
         }
         if force {
             tx.execute_batch(
-                "DELETE FROM groups; DELETE FROM dispatches; DELETE FROM tasks; DELETE FROM messages;",
+                "DELETE FROM groups; DELETE FROM dispatches; DELETE FROM tasks; DELETE FROM messages; DELETE FROM executions;",
+            )?;
+        }
+        for execution in &data.executions {
+            tx.execute(
+                "INSERT INTO executions (id,created_at,created_by,title,note)
+                 VALUES (?1,?2,?3,?4,?5)",
+                params![
+                    execution.id,
+                    execution.created_at,
+                    execution.created_by,
+                    execution.title,
+                    execution.note
+                ],
             )?;
         }
         for task in &data.tasks {
             tx.execute(
                 "INSERT INTO tasks
-                 (id,created_at,updated_at,created_by,owner,title,spec,meta,state,result,thread_id,priority,due_at,dedupe_key,model,runner,cwd,lease_secs,timeout_secs,timeout_grace_secs,hard_timeout_secs,last_run_reason,last_error)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)",
+                 (id,created_at,updated_at,created_by,owner,title,spec,meta,state,result,thread_id,priority,due_at,dedupe_key,model,runner,cwd,lease_secs,timeout_secs,timeout_grace_secs,hard_timeout_secs,last_run_reason,last_error,execution_id)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)",
                 params![
                     task.id,
                     task.created_at,
@@ -4234,7 +4891,8 @@ impl Store {
                     task.timeout_grace_secs,
                     task.hard_timeout_secs,
                     task.last_run_reason,
-                    task.last_error
+                    task.last_error,
+                    task.execution_id
                 ],
             )?;
         }
@@ -4272,8 +4930,8 @@ impl Store {
         for message in &data.messages {
             tx.execute(
                 "INSERT INTO messages
-                 (seq,id,created_at,from_agent,to_agent,thread_id,task_id,reply_to,kind,priority,body,meta,state,claimed_by,claimed_at,lease_until,acked_at,attempts,next_attempt_at,expires_at,dedupe_key,note)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
+                 (seq,id,created_at,from_agent,to_agent,thread_id,task_id,reply_to,kind,priority,body,meta,state,claimed_by,claimed_at,lease_until,acked_at,attempts,next_attempt_at,expires_at,dedupe_key,note,execution_id)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)",
                 params![
                     message.seq,
                     message.id,
@@ -4296,7 +4954,8 @@ impl Store {
                     message.next_attempt_at,
                     message.expires_at,
                     message.dedupe_key,
-                    message.note
+                    message.note,
+                    message.execution_id
                 ],
             )?;
         }
@@ -4312,6 +4971,7 @@ impl Store {
             tasks: data.tasks.len(),
             dispatches: data.dispatches.len(),
             groups: data.groups.len(),
+            executions: data.executions.len(),
         })
     }
 

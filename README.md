@@ -22,6 +22,9 @@ runners for `opencode`, `claude` and `codex` are built in.
   output. Tasks are queued by default.
 - **Supervision** — soft/hard timeouts, heartbeats, retries, per-agent and
   per-database concurrency caps, `task cancel`, `runner list` / `runner kill`.
+- **Executions** — `execution create` opens a batch; `task create` and `send`
+  take `--execution <id>`. `execution show` gives one line per agent in the
+  latest batch: its state, the task it is on, its last output and when that was.
 - **Operations** — `status`, `log`, `who`, `watch`, `reap`, `export`/`import`,
   `backup`, `gc`, `doctor`; every command supports `--json` and stable exit codes.
 
@@ -64,8 +67,9 @@ curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/wusende/buslet
 The mirror must serve both raw files and release downloads; checksum verification
 still runs.
 
-Default DB: `~/.agents/bus/bus.db` (`--db <path>` to override). Linux is the
-primary tested platform; macOS compiles and runs; Windows is not supported.
+Default DB: `~/.agents/bus/bus.db` (`--db <path>` to override). Linux and
+macOS are tested in CI; Windows is not supported. Runner process discovery
+(orphan runners, `cwd`) reads `/proc` and works on Linux only.
 Publishing notes: [docs/publishing.md](docs/publishing.md).
 
 ## Quick start
@@ -114,6 +118,35 @@ bus task result <task_id> --json
   `3d` or N seconds), a repeatable `--state`, or `--agent`; filters combine.
 - Long tasks: `bus task heartbeat <task_id> --agent omp --dispatch <dispatch_id> --lease 3600`.
 
+### Watch a whole batch
+
+```bash
+EXEC=$(bus execution create --json --agent coord --title "Audit: uncommitted changes" \
+  | python3 -c 'import sys,json; print(json.load(sys.stdin)["execution"]["id"])')
+bus task create --agent coord --owner reviewer-1 --execution "$EXEC" \
+  --title "Review src/lib.rs" --run --trusted
+
+bus execution show        # the latest batch; pass <id> for another one
+bus execution list        # recent batches, one line each
+```
+
+`execution show` prints one line per agent with a status, the task it is on,
+the last line of its runner log or its last message, and how long ago that was:
+
+| Status | Meaning |
+|---|---|
+| `running` | A task is dispatched and its runner is alive |
+| `overdue` | `running`, and past its soft `--timeout` |
+| `lost` | Dispatched, but the runner is gone (wait for the lease or cancel) |
+| `queued` | Has a task waiting to be claimed, nothing running |
+| `done` | All of its tasks completed |
+| `failed` | A task failed, was blocked or canceled; nothing running |
+| `idle` | Only received messages in this batch, has no task |
+
+Replies, and messages sent with `--task <id>`, join the batch of the message
+or task without `--execution`. `task list --execution <id>` and
+`log --execution <id>` narrow to one batch.
+
 ## Key rules
 
 - **Pull-only:** no daemon, no push, no wake-up; polling interval is the latency.
@@ -129,6 +162,10 @@ bus task result <task_id> --json
   are observational. Run `bus reap` to recover expired dispatches/leases.
 - **Watch vs log:** `bus watch` follows new messages (`--since 0` includes
   history, `--once` exits); `bus task log <id> --follow` follows runner output.
+- **Retention:** `bus gc` removes acked/dead messages older than 30 days and
+  runner logs of finished tasks older than 30 days (`--dry-run` to count).
+  Finished tasks stay unless you pass `--tasks-older-than-days N`; a deleted
+  task frees its `--dedupe-key`, so the same key can create a task again.
 
 ## Security
 
