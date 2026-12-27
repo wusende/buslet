@@ -1,5 +1,33 @@
 # Changelog
 
+## v0.7.0 — 2026-12-27
+
+- Added executions: batches of tasks and messages. `bus execution create`
+  starts one; `task create`, `send` and `request` take `--execution <id>`;
+  and `bus execution show` (the latest batch, or `<id>`) lists every agent
+  with its status, the task it is on, its last output or message, and when
+  that was. Statuses are `running`, `overdue`, `lost` (dispatched but the
+  runner is gone), `queued`, `done`, `failed` and `idle`. `bus execution
+  list`, `task list --execution` and `log --execution` narrow to a batch;
+  replies and messages sent with `--task` join the batch on their own.
+- Schema v8 migrates v7 databases the next time `bus init` runs. The
+  migration is one-way: back up first with `bus backup`. Binaries older than
+  v0.7.0 refuse a v8 database with `SCHEMA_TOO_NEW`.
+- The supervisor buslet starts for a runner no longer writes its own
+  `executed <dispatch>` line into the task log, so the log ends with the
+  runner's output.
+- `task show`, `task list` and `task await` now decide `alive` /
+  `runner_alive` the same way as `runner list`. On macOS, which has no
+  `/proc`, they reported `false` for a running runner, so a coordinator could
+  mistake a live task for a dead one.
+- A runner whose dispatch could not be recorded after launch is now released
+  back to the queue. The task used to stay `dispatched` with no runner until
+  its lease expired.
+- `bus gc` now also prunes runner logs: logs of finished tasks older than
+  `--logs-older-than-days` (default 30), and every log of a task it deleted.
+  Finished tasks are kept unless `--tasks-older-than-days N` is given, because
+  deleting a task frees its `--dedupe-key` for reuse.
+
 ## v0.6.2 — 2026-12-23
 
 - `task list --compact --json` now also drops the latest dispatch's `result`

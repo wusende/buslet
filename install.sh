@@ -6,7 +6,7 @@
 #
 # Remote install from GitHub Releases (no Rust toolchain needed):
 #   curl -fsSL https://raw.githubusercontent.com/wusende/buslet/main/install.sh | bash
-#   curl -fsSL https://raw.githubusercontent.com/wusende/buslet/main/install.sh | bash -s -- --version v0.6.2
+#   curl -fsSL https://raw.githubusercontent.com/wusende/buslet/main/install.sh | bash -s -- --version v0.7.0
 #
 # Options:
 #   --prefix DIR       Install directory (default: $BUSLET_PREFIX or ~/.local/bin)
@@ -42,7 +42,7 @@ Install buslet (the `bus` binary) into a local bin directory.
 Usage:
   ./install.sh [--prefix DIR] [--no-build]
   curl -fsSL https://raw.githubusercontent.com/wusende/buslet/main/install.sh | bash
-  curl -fsSL https://raw.githubusercontent.com/wusende/buslet/main/install.sh | bash -s -- --version v0.6.2
+  curl -fsSL https://raw.githubusercontent.com/wusende/buslet/main/install.sh | bash -s -- --version v0.7.0
 
 Options:
   --prefix DIR       Install directory (default: $BUSLET_PREFIX or ~/.local/bin)
